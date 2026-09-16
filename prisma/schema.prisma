@@ -1,0 +1,304 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model List {
+  id         Int             @id @default(autoincrement())
+  name       String
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+  recipients ListRecipient[]
+  campaigns  Campaign[]
+
+  @@map("lists")
+}
+
+model ListRecipient {
+  id        Int      @id @default(autoincrement())
+  listId    Int
+  email     String
+  createdAt DateTime @default(now())
+  list      List     @relation(fields: [listId], references: [id], onDelete: Cascade)
+
+  // Cross-campaign engagement flags: this list can be reused by several
+  // campaigns, so these represent "has this recipient ever opened/clicked
+  // anything we sent them" rather than being scoped to one campaign. The
+  // authoritative per-campaign/per-run record is EmailSend.
+  opened     Boolean   @default(false)
+  openedAt   DateTime?
+  openCount  Int       @default(0)
+  clicked    Boolean   @default(false)
+  clickedAt  DateTime?
+  clickCount Int       @default(0)
+
+  // Denormalized from the global EmailPreference table (kept in sync on
+  // unsubscribe and on new upload) so send-time filtering and list-page
+  // display don't need a join. EmailPreference (keyed by email) remains the
+  // actual source of truth, since the same email can appear on many lists.
+  unsubscribed   Boolean   @default(false)
+  unsubscribedAt DateTime?
+
+  sends EmailSend[]
+
+  @@index([listId])
+  @@index([listId, email])
+  @@map("list_recipients")
+}
+
+model SenderList {
+  id          Int                @id @default(autoincrement())
+  name        String
+  smtpHost    String             @default("smtp.gmail.com")
+  smtpPort    Int                @default(587)
+  smtpSecure  Boolean            @default(false)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+  credentials SenderCredential[]
+  campaigns   Campaign[]
+
+  @@map("sender_lists")
+}
+
+model SenderCredential {
+  id           Int        @id @default(autoincrement())
+  senderListId Int
+  email        String
+  username     String
+  displayName  String     @default("")
+  password     String
+  banned       Boolean    @default(false)
+  bannedReason String?
+  bannedError  String?
+  bannedAt     DateTime?
+  createdAt    DateTime   @default(now())
+  senderList   SenderList @relation(fields: [senderListId], references: [id], onDelete: Cascade)
+
+  @@index([senderListId])
+  @@map("sender_credentials")
+}
+
+model Campaign {
+  id     Int    @id @default(autoincrement())
+  name   String
+  status String @default("draft") // draft | running | paused | done | cancelled | error
+
+  listId       Int?
+  senderListId Int?
+  list         List?       @relation(fields: [listId], references: [id], onDelete: SetNull)
+  senderList   SenderList? @relation(fields: [senderListId], references: [id], onDelete: SetNull)
+
+  // Message + send settings (proxyIds/proxyRotateEvery, subject, text, html, headersRaw,
+  // encoding, perCredential, batchSize, delayMs, maxEmails, skipEmails, monitorEmail,
+  // monitorEvery, fromName, fromOverride). SMTP host/port/secure now live on the SenderList.
+  settings Json @default("{}")
+
+  // Live/resumable engine state
+  queueIndex      Int   @default(0)
+  rrPointer       Int   @default(0)
+  credentialQuota Json  @default("{}") // { [senderCredentialId]: remainingQuota }
+  retryQueue      Json  @default("[]") // string[] recipient emails bumped back after a mid-wave ban
+  sentCount       Int   @default(0)
+  failedCount     Int   @default(0)
+  skippedCount    Int   @default(0)
+  total           Int   @default(0)
+  errorMessage    String?
+  // Unique-recipient counts (not raw hit counts) for the current/latest run —
+  // mirrors sentCount/failedCount's "current run" semantics, reset on start().
+  openedCount     Int   @default(0)
+  clickedCount    Int   @default(0)
+
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+  logs      CampaignLog[]
+  runs      CampaignRun[]
+  sends     EmailSend[]
+
+  @@map("campaigns")
+}
+
+model Proxy {
+  id        Int      @id @default(autoincrement())
+  name      String
+  url       String // e.g. http://user:pass@host:port or socks5://user:pass@host:port
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("proxies")
+}
+
+model CampaignLog {
+  id              Int      @id @default(autoincrement())
+  campaignId      Int
+  level           String // ok | error | banned | monitor | monitor-error | batch
+  toEmail         String?
+  credentialEmail String?
+  messageId       String?
+  error           String?
+  note            String?
+  createdAt       DateTime @default(now())
+  campaign        Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, createdAt])
+  @@map("campaign_logs")
+}
+
+// One row per distinct "start" of a campaign (a fresh start() call — resume()
+// after a pause continues the same run/row, it doesn't create a new one).
+// Lets a campaign that's been run multiple times (e.g. re-run with a bumped
+// skipEmails to reach a further slice of the list) show a history of past
+// runs and where each one left off, instead of the current running/live
+// counters on Campaign being overwritten every time start() is called again.
+model CampaignRun {
+  id         Int       @id @default(autoincrement())
+  campaignId Int
+  campaign   Campaign  @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  status String @default("running") // running | paused | done | cancelled | error
+
+  // Settings snapshot at the moment this run started, so history remains
+  // meaningful even if the campaign's settings/list/sender list are changed
+  // or deleted afterwards.
+  skipEmails     Int
+  maxEmails      Int
+  listId         Int?
+  listName       String?
+  senderListId   Int?
+  senderListName String?
+
+  sentCount    Int     @default(0)
+  failedCount  Int     @default(0)
+  skippedCount Int     @default(0)
+  total        Int     @default(0)
+  errorMessage String?
+  openedCount  Int     @default(0)
+  clickedCount Int     @default(0)
+
+  startedAt DateTime  @default(now())
+  endedAt   DateTime?
+
+  sends EmailSend[]
+
+  @@index([campaignId, startedAt])
+  @@map("campaign_runs")
+}
+
+// One row per tracked outbound email (only created when the campaign has
+// trackOpens and/or trackClicks enabled). The `token` is embedded in the
+// pixel/redirect URLs injected into the HTML body, and is how the public
+// tracking endpoints (server/routes/t/o|c/[token]) resolve a hit back to a
+// campaign/run/recipient without exposing any real ids or emails in the URL.
+model EmailSend {
+  id          Int            @id @default(autoincrement())
+  token       String         @unique
+  campaignId  Int
+  campaign    Campaign       @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  runId       Int?
+  run         CampaignRun?   @relation(fields: [runId], references: [id], onDelete: SetNull)
+  recipientId Int?
+  recipient   ListRecipient? @relation(fields: [recipientId], references: [id], onDelete: SetNull)
+  email       String
+
+  sentAt         DateTime  @default(now())
+  openedAt       DateTime?
+  openCount      Int       @default(0)
+  clickedAt      DateTime?
+  clickCount     Int       @default(0)
+  lastClickedUrl String?
+
+  @@index([campaignId])
+  @@index([recipientId])
+  @@map("email_sends")
+}
+
+// Global, per-email-address record — the source of truth for unsubscribes and
+// preferences, independent of which List(s) that address happens to appear
+// on (so unsubscribing once is honored everywhere, forever, not just on the
+// list the triggering campaign used). ListRecipient.unsubscribed is a
+// denormalized copy of `unsubscribed` here for fast send-time filtering.
+model EmailPreference {
+  id             Int       @id @default(autoincrement())
+  email          String    @unique
+  unsubscribed   Boolean   @default(false)
+  unsubscribedAt DateTime?
+  // Freeform, e.g. { "reducedFrequency": true } — kept as JSON since the set
+  // of real preferences isn't defined yet; add fields here as needed without
+  // another migration.
+  preferences Json @default("{}")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("email_preferences")
+}
+
+model Domain {
+  id          Int     @id @default(autoincrement())
+  name        String  @unique // e.g. example.com
+  provider    String  @default("namecheap") // namecheap | other — only namecheap has real API automation for now
+  description String?
+
+  // Cloudflare migration state
+  cloudflareZoneId      String?
+  cloudflareNameservers Json? // string[] assigned by Cloudflare when the zone was created
+  moveStatus            String    @default("not_started") // not_started | pending | active | error
+  moveError             String?
+  lastCheckedAt         DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  dnsRecords DomainDnsRecord[]
+
+  @@map("domains")
+}
+
+model DomainDnsRecord {
+  id       Int    @id @default(autoincrement())
+  domainId Int
+  domain   Domain @relation(fields: [domainId], references: [id], onDelete: Cascade)
+
+  type     String // A | AAAA | CNAME | TXT | MX | NS | etc
+  name     String // e.g. "@", "www", "mail"
+  content  String
+  ttl      Int     @default(3600) // seconds; Cloudflare treats 1 as "auto"
+  priority Int? // only meaningful for MX (and similar) records
+  proxied  Boolean @default(false) // Cloudflare orange-cloud proxying
+
+  cloudflareRecordId String?
+  publishStatus      String    @default("draft") // draft | published | error
+  publishError       String?
+  lastPublishedAt    DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([domainId])
+  @@map("domain_dns_records")
+}
+
+// Singleton row (id is always 1) holding app-wide third-party API credentials
+// for the Domains feature. Plaintext, consistent with how SMTP credential
+// passwords are already stored elsewhere in this app.
+model AppSetting {
+  id Int @id @default(1)
+
+  namecheapApiUser  String?
+  namecheapApiKey   String?
+  namecheapUsername String?
+  namecheapClientIp String?
+
+  cloudflareApiToken  String?
+  cloudflareAccountId String?
+
+  updatedAt DateTime @updatedAt
+
+  @@map("app_settings")
+}

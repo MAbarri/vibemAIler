@@ -1,0 +1,960 @@
+<script setup lang="ts">
+interface CampaignSettings {
+  listId: number | null
+  senderListId: number | null
+  proxyIds: number[]
+  proxyRotateEvery?: number
+  fromName?: string
+  fromOverride?: string
+  subject?: string
+  headersRaw?: string
+  text?: string
+  html?: string
+  encoding?: string
+  perCredential: number
+  batchSize: number
+  delayMs: number
+  maxEmails?: number
+  skipEmails?: number
+  monitorEmail?: string
+  monitorEvery?: number
+  testCredentialId?: number | null
+  testTo?: string
+  trackOpens?: boolean
+  trackClicks?: boolean
+  recipientFilter?: 'all' | 'excludeUnsubscribed' | 'openersOnly' | 'clickersOnly'
+}
+
+interface CampaignData {
+  id: number
+  name: string
+  status: string
+  settings: CampaignSettings
+  sentCount: number
+  failedCount: number
+  skippedCount: number
+  openedCount: number
+  clickedCount: number
+  total: number
+  errorMessage: string | null
+  list: { id: number, name: string } | null
+  senderList: { id: number, name: string } | null
+}
+
+interface LogEntry {
+  id: number
+  level: string
+  toEmail: string | null
+  credentialEmail: string | null
+  messageId: string | null
+  error: string | null
+  note: string | null
+  createdAt: string
+}
+
+interface CampaignRun {
+  id: number
+  status: string
+  skipEmails: number
+  maxEmails: number
+  listName: string | null
+  senderListName: string | null
+  sentCount: number
+  failedCount: number
+  skippedCount: number
+  openedCount: number
+  clickedCount: number
+  total: number
+  errorMessage: string | null
+  startedAt: string
+  endedAt: string | null
+}
+
+const route = useRoute()
+const id = computed(() => Number(route.params.id))
+const toast = useToast()
+
+const { data: campaign, refresh: refreshCampaign } = await useFetch<CampaignData>(() => `/api/campaigns/${id.value}`)
+const { data: runs, refresh: refreshRuns } = await useFetch<{ runs: CampaignRun[] }>(() => `/api/campaigns/${id.value}/runs`)
+const { data: lists } = await useFetch<{
+  id: number
+  name: string
+  count: number
+  unsubscribedCount: number
+  openedCount: number
+  clickedCount: number
+}[]>('/api/lists')
+const { data: senderLists } = await useFetch<{
+  id: number
+  name: string
+  count: number
+  bannedCount: number
+  smtpHost: string
+  smtpPort: number
+  smtpSecure: boolean
+}[]>('/api/senders')
+const { data: proxies } = await useFetch<{ id: number, name: string, url: string }[]>('/api/proxies')
+
+const listOptions = computed(() => (lists.value || []).map(l => ({ label: `${l.name} (${l.count})`, value: l.id })))
+const selectedList = computed(() => (lists.value || []).find(l => l.id === form.listId))
+const senderListOptions = computed(() => (senderLists.value || []).map(s => ({ label: `${s.name} (${s.count - s.bannedCount} active)`, value: s.id })))
+const proxyOptions = computed(() => (proxies.value || []).map(p => ({ label: `${p.name} (${p.url.replace(/:\/\/.*@/, '://***@')})`, value: p.id })))
+
+const recipientFilterOptions = [
+  { label: 'All', value: 'all' },
+  { label: 'All but unsubscribers', value: 'excludeUnsubscribed' },
+  { label: 'Openers only', value: 'openersOnly' },
+  { label: 'Clickers only', value: 'clickersOnly' }
+]
+
+const selectedSenderList = computed(() => (senderLists.value || []).find(s => s.id === form.senderListId))
+
+// Reka UI's Select (which USelectMenu wraps) reserves an empty string as the
+// internal "no selection / show placeholder" sentinel, so an item can't use
+// value: '' — doing so breaks the select (it won't open at all). We still
+// want '' to mean "use default" everywhere else (server, saved settings), so
+// we use a non-empty sentinel here and translate via encodingSelectValue.
+const DEFAULT_ENCODING_SENTINEL = '__default__'
+const encodingOptions = [
+  { label: '(default)', value: DEFAULT_ENCODING_SENTINEL },
+  { label: 'quoted-printable', value: 'quoted-printable' },
+  { label: 'base64', value: 'base64' },
+  { label: '7bit', value: '7bit' },
+  { label: '8bit', value: '8bit' }
+]
+
+const form = reactive<CampaignSettings>({
+  listId: null,
+  senderListId: null,
+  proxyIds: [],
+  proxyRotateEvery: 0,
+  fromName: '',
+  fromOverride: '',
+  subject: '',
+  headersRaw: '',
+  text: '',
+  html: '',
+  encoding: '',
+  perCredential: 10,
+  batchSize: 1,
+  delayMs: 3000,
+  maxEmails: 0,
+  skipEmails: 0,
+  monitorEmail: '',
+  monitorEvery: 0,
+  testCredentialId: null,
+  testTo: '',
+  trackOpens: false,
+  trackClicks: false,
+  recipientFilter: 'excludeUnsubscribed'
+})
+const nameEdit = ref('')
+
+const encodingSelectValue = computed({
+  get: () => form.encoding || DEFAULT_ENCODING_SENTINEL,
+  set: (v: string) => { form.encoding = v === DEFAULT_ENCODING_SENTINEL ? '' : v }
+})
+
+// Sync the edit form from the server only when a genuinely different
+// campaign is loaded (id changes), not on every periodic refresh of the
+// same campaign — otherwise in-progress edits get overwritten every time
+// the background poll refetches the campaign (see startPolling below).
+watch(() => campaign.value?.id, (newId, oldId) => {
+  if (newId === undefined || newId === oldId) return
+  const c = campaign.value
+  if (!c) return
+  nameEdit.value = c.name
+  Object.assign(form, c.settings)
+  if (!form.proxyIds) form.proxyIds = []
+}, { immediate: true })
+
+const editable = computed(() => !['running', 'paused'].includes(campaign.value?.status || ''))
+
+const saving = ref(false)
+async function saveSettings() {
+  saving.value = true
+  try {
+    await $fetch(`/api/campaigns/${id.value}`, { method: 'PATCH', body: { name: nameEdit.value, settings: form } })
+    toast.add({ title: 'Saved', color: 'success' })
+    await refreshCampaign()
+  } catch (err: any) {
+    toast.add({ title: 'Save failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    saving.value = false
+  }
+}
+
+// ---------- Run controls ----------
+
+const acting = ref(false)
+async function callAction(action: 'start' | 'pause' | 'resume' | 'cancel') {
+  acting.value = true
+  try {
+    await $fetch(`/api/campaigns/${id.value}/${action}`, { method: 'POST' })
+    await refreshCampaign()
+    await refreshRuns()
+    if (action === 'start' || action === 'resume') {
+      logs.value = []
+      lastLogId.value = 0
+    }
+  } catch (err: any) {
+    toast.add({ title: `Failed to ${action}`, description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    acting.value = false
+  }
+}
+
+// ---------- Live logs ----------
+
+const logs = ref<LogEntry[]>([])
+const lastLogId = ref(0)
+const logContainer = ref<HTMLElement | null>(null)
+
+async function pollLogs() {
+  const res = await $fetch<{ logs: LogEntry[] }>(`/api/campaigns/${id.value}/logs`, {
+    query: { afterId: lastLogId.value, limit: 500 }
+  })
+  if (res.logs.length) {
+    logs.value.push(...res.logs)
+    lastLogId.value = res.logs[res.logs.length - 1]!.id
+    nextTick(() => {
+      if (logContainer.value) logContainer.value.scrollTop = logContainer.value.scrollHeight
+    })
+  }
+}
+
+let pollTimer: ReturnType<typeof setInterval> | undefined
+function startPolling() {
+  if (pollTimer) return
+  pollTimer = setInterval(async () => {
+    await pollLogs()
+    await refreshCampaign()
+    await refreshRuns()
+  }, 1500)
+}
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+}
+
+// Only keep refetching while a send is actually in progress. This also
+// means the campaign object (and therefore the form-sync watcher above)
+// stops changing once a run ends, draft/done/cancelled/error pages are
+// static, and settings become editable again without a background timer
+// fighting with the fields you're editing.
+watch(() => campaign.value?.status, (status) => {
+  if (status === 'running') startPolling()
+  else stopPolling()
+}, { immediate: true })
+
+onMounted(async () => {
+  await pollLogs()
+})
+onUnmounted(() => stopPolling())
+
+function logIcon(level: string) {
+  switch (level) {
+    case 'ok': return { icon: 'i-lucide-check', color: 'text-success' }
+    case 'error': return { icon: 'i-lucide-x', color: 'text-error' }
+    case 'banned': return { icon: 'i-lucide-shield-off', color: 'text-error font-semibold' }
+    case 'monitor': return { icon: 'i-lucide-inbox', color: 'text-primary' }
+    case 'monitor-error': return { icon: 'i-lucide-triangle-alert', color: 'text-warning' }
+    case 'batch': return { icon: 'i-lucide-package', color: 'text-muted italic' }
+    default: return { icon: 'i-lucide-circle', color: 'text-muted' }
+  }
+}
+function logText(l: LogEntry) {
+  if (l.level === 'batch') return l.note
+  if (l.level === 'monitor') return `monitor copy → ${l.toEmail} (via ${l.credentialEmail}) — ${l.note}`
+  if (l.level === 'monitor-error') return `monitor copy FAILED → ${l.toEmail} (via ${l.credentialEmail}) — ${l.error}`
+  if (l.level === 'banned') return `${l.credentialEmail} — ${l.note} — ${l.error}`
+  if (l.level === 'ok') return `${l.toEmail} (via ${l.credentialEmail})`
+  return `${l.toEmail} (via ${l.credentialEmail}) — ${l.error}`
+}
+
+const progressPct = computed(() => {
+  if (!campaign.value || !campaign.value.total) return 0
+  const done = campaign.value.sentCount + campaign.value.failedCount
+  return Math.round((done / campaign.value.total) * 100)
+})
+
+// ---------- Past runs ----------
+
+const runStatusColor: Record<string, string> = {
+  running: 'success',
+  paused: 'warning',
+  done: 'info',
+  cancelled: 'neutral',
+  error: 'error'
+}
+
+function formatDateTime(iso: string) {
+  return new Date(iso).toLocaleString()
+}
+
+function formatDuration(startedAt: string, endedAt: string | null) {
+  const start = new Date(startedAt).getTime()
+  const end = endedAt ? new Date(endedAt).getTime() : Date.now()
+  const seconds = Math.max(0, Math.round((end - start) / 1000))
+  const h = Math.floor(seconds / 3600)
+  const m = Math.floor((seconds % 3600) / 60)
+  const s = seconds % 60
+  return [h, m, s]
+    .map((v, i) => (i === 0 && v === 0 ? null : String(v).padStart(2, '0')))
+    .filter(v => v !== null)
+    .join(':') || '0s'
+}
+
+// ---------- Test send ----------
+
+const testCredentials = ref<{ id: number, email: string, displayName: string, banned: boolean }[]>([])
+watch(() => form.senderListId, async (senderListId) => {
+  testCredentials.value = []
+  if (!senderListId) return
+  const res = await $fetch<{ credentials: typeof testCredentials.value }>(`/api/senders/${senderListId}`)
+  testCredentials.value = res.credentials.filter(c => !c.banned)
+}, { immediate: true })
+
+// Keep the saved test credential selection if it's still valid for the
+// current sender list; only fall back to the first active credential if
+// there's no saved choice or it's no longer present/active.
+watch(testCredentials, (creds) => {
+  if (!creds.length) {
+    form.testCredentialId = null
+    return
+  }
+  const stillValid = creds.some(c => c.id === form.testCredentialId)
+  if (!stillValid) form.testCredentialId = creds[0]!.id
+})
+
+const testSending = ref(false)
+const testResult = ref<{ ok: boolean, message: string } | null>(null)
+
+async function sendTest() {
+  testSending.value = true
+  testResult.value = null
+  try {
+    const res = await $fetch<{ ok: boolean, messageId: string, usedCredential: string }>(`/api/campaigns/${id.value}/test-send`, {
+      method: 'POST',
+      body: { to: form.testTo, credentialId: form.testCredentialId, settingsOverride: form }
+    })
+    testResult.value = { ok: true, message: `Sent via ${res.usedCredential} — ${res.messageId}` }
+  } catch (err: any) {
+    testResult.value = { ok: false, message: err?.data?.statusMessage || 'Failed' }
+  } finally {
+    testSending.value = false
+  }
+}
+
+const activeTab = ref('text')
+</script>
+
+<template>
+  <div
+    v-if="campaign"
+    class="flex flex-col gap-6"
+  >
+    <div class="flex items-center gap-2">
+      <UButton
+        icon="i-lucide-arrow-left"
+        variant="ghost"
+        color="neutral"
+        to="/campaigns"
+      />
+      <UInput
+        v-model="nameEdit"
+        :disabled="!editable"
+        class="text-xl font-semibold flex-1"
+        size="lg"
+      />
+      <UBadge
+        :color="({ draft: 'neutral', running: 'success', paused: 'warning', done: 'info', cancelled: 'neutral', error: 'error' }[campaign.status] as any) || 'neutral'"
+        variant="subtle"
+        size="lg"
+      >
+        {{ campaign.status }}
+      </UBadge>
+    </div>
+
+    <UAlert
+      v-if="!editable"
+      icon="i-lucide-lock"
+      color="warning"
+      variant="subtle"
+      title="Settings are locked while the campaign is running or paused"
+      description="Pause and cancel it (or wait for completion) to edit list/sender/message settings."
+    />
+    <UAlert
+      v-if="campaign.status === 'error' && campaign.errorMessage"
+      icon="i-lucide-triangle-alert"
+      color="error"
+      variant="subtle"
+      title="Last run errored"
+      :description="campaign.errorMessage"
+    />
+
+    <!-- Recipients & Senders -->
+    <UCard>
+      <template #header>
+        <span class="font-medium">1. Recipients &amp; Senders</span>
+      </template>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <UFormField label="Recipient list">
+          <USelectMenu
+            :model-value="form.listId ?? undefined"
+            :items="listOptions"
+            value-key="value"
+            :disabled="!editable"
+            class="w-full"
+            placeholder="Select a list"
+            @update:model-value="(v) => (form.listId = v ?? null)"
+          />
+          <p
+            v-if="selectedList"
+            class="text-xs text-muted mt-1.5"
+          >
+            {{ selectedList.count }} all · {{ selectedList.unsubscribedCount }} unsubscribed ·
+            {{ selectedList.openedCount }} openers · {{ selectedList.clickedCount }} clickers
+          </p>
+        </UFormField>
+        <UFormField
+          label="Recipients"
+          hint="Openers/clickers only always exclude unsubscribed too"
+        >
+          <USelectMenu
+            :model-value="form.recipientFilter ?? 'excludeUnsubscribed'"
+            :items="recipientFilterOptions"
+            value-key="value"
+            :disabled="!editable"
+            class="w-full"
+            @update:model-value="(v) => (form.recipientFilter = (v ?? 'excludeUnsubscribed') as typeof form.recipientFilter)"
+          />
+        </UFormField>
+        <UFormField label="Sender list">
+          <USelectMenu
+            :model-value="form.senderListId ?? undefined"
+            :items="senderListOptions"
+            value-key="value"
+            :disabled="!editable"
+            class="w-full"
+            placeholder="Select a sender list"
+            @update:model-value="(v) => (form.senderListId = v ?? null)"
+          />
+        </UFormField>
+      </div>
+
+      <div
+        v-if="selectedSenderList"
+        class="mt-4 flex items-center gap-2 text-sm text-muted"
+      >
+        <UIcon name="i-lucide-server" class="shrink-0" />
+        <span>
+          Sends via <span class="font-mono">{{ selectedSenderList.smtpHost }}:{{ selectedSenderList.smtpPort }}</span>
+          ({{ selectedSenderList.smtpSecure ? 'implicit TLS' : 'STARTTLS/plain' }})
+        </span>
+        <NuxtLink
+          :to="`/senders/${selectedSenderList.id}`"
+          class="text-primary hover:underline"
+        >
+          edit
+        </NuxtLink>
+      </div>
+    </UCard>
+
+    <!-- Proxy -->
+    <UCard>
+      <template #header>
+        <span class="font-medium">2. Proxy</span>
+      </template>
+      <div class="flex flex-col gap-4">
+        <UFormField
+          label="Proxies"
+          hint="none selected = direct connection. Select 2+ to rotate between them."
+        >
+          <USelectMenu
+            v-model="form.proxyIds"
+            :items="proxyOptions"
+            value-key="value"
+            multiple
+            :disabled="!editable"
+            class="w-full"
+            placeholder="Select proxies (optional)"
+          />
+        </UFormField>
+        <UFormField
+          v-if="form.proxyIds.length > 1"
+          label="Rotate every N sends"
+          hint="switches to the next proxy in the list after this many total successful sends"
+          class="max-w-xs"
+        >
+          <UInput
+            v-model.number="form.proxyRotateEvery"
+            type="number"
+            min="1"
+            :disabled="!editable"
+            class="w-full"
+          />
+        </UFormField>
+        <p v-if="proxyOptions.length === 0" class="text-sm text-muted">
+          No proxies configured yet. <NuxtLink to="/proxies" class="text-primary hover:underline">Add one</NuxtLink> to use it here.
+        </p>
+      </div>
+    </UCard>
+
+    <!-- Message -->
+    <UCard>
+      <template #header>
+        <span class="font-medium">3. Message</span>
+      </template>
+      <div class="flex flex-col gap-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <UFormField
+            label="From name"
+            hint="optional, defaults to credential's display name"
+          >
+            <UInput
+              v-model="form.fromName"
+              :disabled="!editable"
+              class="w-full"
+            />
+          </UFormField>
+          <UFormField
+            label="From address override"
+            hint="optional, defaults to credential's email"
+          >
+            <UInput
+              v-model="form.fromOverride"
+              :disabled="!editable"
+              class="w-full"
+            />
+          </UFormField>
+        </div>
+
+        <UFormField label="Subject">
+          <UInput
+            v-model="form.subject"
+            :disabled="!editable"
+            placeholder="Supports {{email}}"
+            class="w-full"
+          />
+        </UFormField>
+
+        <UFormField
+          label="Custom headers"
+          hint='One "Name: value" per line'
+        >
+          <UTextarea
+            v-model="form.headersRaw"
+            :disabled="!editable"
+            :rows="2"
+            class="w-full font-mono"
+          />
+        </UFormField>
+
+        <UFormField
+          label="Content-Transfer-Encoding"
+          class="max-w-xs"
+        >
+          <USelectMenu
+            v-model="encodingSelectValue"
+            :items="encodingOptions"
+            value-key="value"
+            :disabled="!editable"
+            class="w-full"
+          />
+        </UFormField>
+
+        <UTabs
+          v-model="activeTab"
+          :items="[{ label: 'Plain text', value: 'text' }, { label: 'HTML source', value: 'html' }]"
+        >
+          <template #content="{ item }">
+            <UTextarea
+              v-if="item.value === 'text'"
+              v-model="form.text"
+              :disabled="!editable"
+              :rows="10"
+              class="w-full font-mono"
+              placeholder="Plain text body. Supports {{email}}."
+            />
+            <UTextarea
+              v-else
+              v-model="form.html"
+              :disabled="!editable"
+              :rows="14"
+              class="w-full font-mono"
+              placeholder="HTML body. Supports {{email}}."
+            />
+          </template>
+        </UTabs>
+
+        <div class="flex flex-col gap-3 pt-2 border-t border-default">
+          <UFormField
+            label="Track opens"
+            description="Embeds an invisible tracking pixel in the HTML body. Only works for HTML emails, and many mail clients block remote images by default — expect an undercount, not an exact number."
+          >
+            <USwitch
+              v-model="form.trackOpens"
+              :disabled="!editable || !form.html"
+            />
+          </UFormField>
+          <UFormField
+            label="Track clicks"
+            description="Rewrites links in the HTML body to go through a tracking redirect. More reliable than open tracking, though automated corporate link-scanners can register as false-positive clicks."
+          >
+            <USwitch
+              v-model="form.trackClicks"
+              :disabled="!editable || !form.html"
+            />
+          </UFormField>
+          <p
+            v-if="!form.html"
+            class="text-sm text-muted"
+          >
+            Add an HTML body above to enable tracking.
+          </p>
+        </div>
+      </div>
+    </UCard>
+
+    <!-- Test send -->
+    <UCard>
+      <template #header>
+        <span class="font-medium">4. Test send</span>
+      </template>
+      <div class="flex flex-col gap-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <UFormField label="Send test using credential">
+            <USelectMenu
+              :model-value="form.testCredentialId ?? undefined"
+              :items="testCredentials.map(c => ({ label: `${c.email}${c.displayName ? ' — ' + c.displayName : ''}`, value: c.id }))"
+              value-key="value"
+              class="w-full"
+              placeholder="Select a credential"
+              @update:model-value="(v) => (form.testCredentialId = v ?? null)"
+            />
+          </UFormField>
+          <UFormField label="Send test to">
+            <UInput
+              v-model="form.testTo"
+              type="email"
+              placeholder="you@personal-email.com"
+              class="w-full"
+            />
+          </UFormField>
+        </div>
+        <UButton
+          :loading="testSending"
+          :disabled="!form.testTo || !form.testCredentialId"
+          class="self-start"
+          @click="sendTest"
+        >
+          Send test email
+        </UButton>
+        <UAlert
+          v-if="testResult"
+          :color="testResult.ok ? 'success' : 'error'"
+          variant="subtle"
+          :description="testResult.message"
+        />
+      </div>
+    </UCard>
+
+    <!-- Campaign controls -->
+    <UCard>
+      <template #header>
+        <span class="font-medium">5. Campaign</span>
+      </template>
+      <div class="flex flex-col gap-4">
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
+          <UFormField
+            label="Skip first N"
+            hint="optional"
+          >
+            <UInput
+              v-model.number="form.skipEmails"
+              type="number"
+              min="0"
+              :disabled="!editable"
+              class="w-full"
+            />
+          </UFormField>
+          <UFormField
+            label="Limit total emails"
+            hint="optional"
+          >
+            <UInput
+              v-model.number="form.maxEmails"
+              type="number"
+              min="0"
+              :disabled="!editable"
+              class="w-full"
+            />
+          </UFormField>
+          <UFormField label="Emails per credential">
+            <UInput
+              v-model.number="form.perCredential"
+              type="number"
+              min="1"
+              :disabled="!editable"
+              class="w-full"
+            />
+          </UFormField>
+          <UFormField
+            label="Batch size"
+            hint="concurrent"
+          >
+            <UInput
+              v-model.number="form.batchSize"
+              type="number"
+              min="1"
+              :disabled="!editable"
+              class="w-full"
+            />
+          </UFormField>
+        </div>
+
+        <UFormField
+          label="Delay between batches (ms)"
+          class="max-w-xs"
+        >
+          <UInput
+            v-model.number="form.delayMs"
+            type="number"
+            min="0"
+            :disabled="!editable"
+            class="w-full"
+          />
+        </UFormField>
+
+        <div class="flex gap-2">
+          <UButton
+            :loading="saving"
+            :disabled="!editable"
+            @click="saveSettings"
+          >
+            Save settings
+          </UButton>
+
+          <UButton
+            v-if="['draft', 'done', 'cancelled', 'error'].includes(campaign.status)"
+            color="primary"
+            icon="i-lucide-play"
+            :loading="acting"
+            @click="callAction('start')"
+          >
+            Start campaign
+          </UButton>
+          <UButton
+            v-if="campaign.status === 'running'"
+            color="warning"
+            icon="i-lucide-pause"
+            :loading="acting"
+            @click="callAction('pause')"
+          >
+            Pause
+          </UButton>
+          <UButton
+            v-if="campaign.status === 'paused'"
+            color="primary"
+            icon="i-lucide-play"
+            :loading="acting"
+            @click="callAction('resume')"
+          >
+            Resume
+          </UButton>
+          <UButton
+            v-if="['running', 'paused'].includes(campaign.status)"
+            color="error"
+            icon="i-lucide-square"
+            :loading="acting"
+            @click="callAction('cancel')"
+          >
+            Cancel
+          </UButton>
+        </div>
+
+        <div v-if="campaign.total > 0">
+          <div class="h-2 rounded bg-elevated overflow-hidden">
+            <div
+              class="h-full bg-primary transition-all"
+              :style="{ width: progressPct + '%' }"
+            />
+          </div>
+          <p class="text-sm text-muted mt-1">
+            {{ campaign.sentCount + campaign.failedCount }}/{{ campaign.total }} processed —
+            ✅ {{ campaign.sentCount }} sent, ❌ {{ campaign.failedCount }} failed, ⏭ {{ campaign.skippedCount }} skipped
+            <template v-if="form.trackOpens || form.trackClicks">
+              — 👁 {{ campaign.openedCount }} opened, 🔗 {{ campaign.clickedCount }} clicked
+            </template>
+          </p>
+        </div>
+
+        <div
+          ref="logContainer"
+          class="max-h-72 overflow-y-auto rounded-md bg-elevated/50 p-3 font-mono text-xs flex flex-col gap-1"
+        >
+          <div
+            v-for="l in logs"
+            :key="l.id"
+            class="flex items-start gap-2"
+            :class="logIcon(l.level).color"
+          >
+            <UIcon
+              :name="logIcon(l.level).icon"
+              class="mt-0.5 shrink-0"
+            />
+            <span>{{ logText(l) }}</span>
+          </div>
+          <p
+            v-if="!logs.length"
+            class="text-muted"
+          >
+            No activity yet.
+          </p>
+        </div>
+      </div>
+    </UCard>
+
+    <!-- Past runs -->
+    <UCard>
+      <template #header>
+        <span class="font-medium">Past runs</span>
+      </template>
+      <div
+        v-if="runs?.runs.length"
+        class="overflow-x-auto"
+      >
+        <table class="w-full text-sm">
+          <thead>
+            <tr class="text-left text-muted border-b border-default">
+              <th class="py-2 pr-4 font-medium">
+                Started
+              </th>
+              <th class="py-2 pr-4 font-medium">
+                Duration
+              </th>
+              <th class="py-2 pr-4 font-medium">
+                Status
+              </th>
+              <th class="py-2 pr-4 font-medium">
+                List / Sender
+              </th>
+              <th class="py-2 pr-4 font-medium text-right">
+                Skip
+              </th>
+              <th class="py-2 pr-4 font-medium text-right">
+                Max
+              </th>
+              <th class="py-2 pr-4 font-medium text-right">
+                Total
+              </th>
+              <th class="py-2 pr-4 font-medium text-right">
+                ✅ Sent
+              </th>
+              <th class="py-2 pr-4 font-medium text-right">
+                ❌ Failed
+              </th>
+              <th class="py-2 pr-4 font-medium text-right">
+                ⏭ Skipped
+              </th>
+              <th class="py-2 pr-4 font-medium text-right">
+                👁 Opened
+              </th>
+              <th class="py-2 font-medium text-right">
+                🔗 Clicked
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="r in runs.runs"
+              :key="r.id"
+              class="border-b border-default last:border-0"
+            >
+              <td class="py-2 pr-4 whitespace-nowrap">
+                {{ formatDateTime(r.startedAt) }}
+              </td>
+              <td class="py-2 pr-4 whitespace-nowrap font-mono">
+                {{ formatDuration(r.startedAt, r.endedAt) }}
+              </td>
+              <td class="py-2 pr-4">
+                <UBadge
+                  :color="(runStatusColor[r.status] as any) || 'neutral'"
+                  variant="subtle"
+                  size="sm"
+                >
+                  {{ r.status }}
+                </UBadge>
+              </td>
+              <td class="py-2 pr-4 whitespace-nowrap text-muted">
+                {{ r.listName || '—' }} / {{ r.senderListName || '—' }}
+              </td>
+              <td class="py-2 pr-4 text-right">
+                {{ r.skipEmails }}
+              </td>
+              <td class="py-2 pr-4 text-right">
+                {{ r.maxEmails || '—' }}
+              </td>
+              <td class="py-2 pr-4 text-right">
+                {{ r.total }}
+              </td>
+              <td class="py-2 pr-4 text-right">
+                {{ r.sentCount }}
+              </td>
+              <td class="py-2 pr-4 text-right">
+                {{ r.failedCount }}
+              </td>
+              <td class="py-2 pr-4 text-right">
+                {{ r.skippedCount }}
+              </td>
+              <td class="py-2 pr-4 text-right">
+                {{ r.openedCount }}
+              </td>
+              <td class="py-2 text-right">
+                {{ r.clickedCount }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p
+        v-else
+        class="text-sm text-muted"
+      >
+        No runs yet — start the campaign to begin the first one.
+      </p>
+    </UCard>
+
+    <!-- Monitor -->
+    <UCard>
+      <template #header>
+        <span class="font-medium">Inbox monitor</span>
+      </template>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <UFormField
+          label="Monitor email"
+          hint="optional — receives periodic copies"
+        >
+          <UInput
+            v-model="form.monitorEmail"
+            type="email"
+            :disabled="!editable"
+            class="w-full"
+          />
+        </UFormField>
+        <UFormField label="Every N sent emails">
+          <UInput
+            v-model.number="form.monitorEvery"
+            type="number"
+            min="0"
+            :disabled="!editable"
+            class="w-full"
+          />
+        </UFormField>
+      </div>
+    </UCard>
+  </div>
+</template>

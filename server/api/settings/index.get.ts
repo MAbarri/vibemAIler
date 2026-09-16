@@ -1,0 +1,12 @@
+export default defineEventHandler(async () => {
+  const settings = await prisma.appSetting.findUnique({ where: { id: 1 } })
+
+  return {
+    namecheapApiUser: settings?.namecheapApiUser || '',
+    namecheapApiKey: settings?.namecheapApiKey || '',
+    namecheapUsername: settings?.namecheapUsername || '',
+    namecheapClientIp: settings?.namecheapClientIp || '',
+    cloudflareApiToken: settings?.cloudflareApiToken || '',
+    cloudflareAccountId: settings?.cloudflareAccountId || ''
+  }
+})

@@ -1,0 +1,22 @@
+import type { NamecheapCredentials } from './namecheap'
+
+export async function getNamecheapCredentials(): Promise<NamecheapCredentials> {
+  const settings = await prisma.appSetting.findUnique({ where: { id: 1 } })
+  if (!settings?.namecheapApiUser || !settings.namecheapApiKey || !settings.namecheapUsername || !settings.namecheapClientIp) {
+    throw createError({ statusCode: 400, statusMessage: 'Namecheap API credentials are not fully configured — set them on the Settings page first' })
+  }
+  return {
+    apiUser: settings.namecheapApiUser,
+    apiKey: settings.namecheapApiKey,
+    username: settings.namecheapUsername,
+    clientIp: settings.namecheapClientIp
+  }
+}
+
+export async function getCloudflareCredentials(): Promise<{ token: string, accountId: string }> {
+  const settings = await prisma.appSetting.findUnique({ where: { id: 1 } })
+  if (!settings?.cloudflareApiToken || !settings.cloudflareAccountId) {
+    throw createError({ statusCode: 400, statusMessage: 'Cloudflare API credentials are not fully configured — set them on the Settings page first' })
+  }
+  return { token: settings.cloudflareApiToken, accountId: settings.cloudflareAccountId }
+}

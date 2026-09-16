@@ -1,0 +1,27 @@
+export default defineEventHandler(async (event) => {
+  const body = await readBody<{
+    namecheapApiUser?: string
+    namecheapApiKey?: string
+    namecheapUsername?: string
+    namecheapClientIp?: string
+    cloudflareApiToken?: string
+    cloudflareAccountId?: string
+  }>(event)
+
+  const data = {
+    namecheapApiUser: (body.namecheapApiUser ?? '').trim(),
+    namecheapApiKey: (body.namecheapApiKey ?? '').trim(),
+    namecheapUsername: (body.namecheapUsername ?? '').trim(),
+    namecheapClientIp: (body.namecheapClientIp ?? '').trim(),
+    cloudflareApiToken: (body.cloudflareApiToken ?? '').trim(),
+    cloudflareAccountId: (body.cloudflareAccountId ?? '').trim()
+  }
+
+  await prisma.appSetting.upsert({
+    where: { id: 1 },
+    create: { id: 1, ...data },
+    update: data
+  })
+
+  return { ok: true }
+})
