@@ -27,6 +27,10 @@ export interface CampaignSettings {
   trackOpens?: boolean
   trackClicks?: boolean
   recipientFilter?: RecipientFilter
+  offerId?: number | null
+  linkDomainId?: number | null
+  offerLinkSlug?: string
+  offerLinkUrl?: string
 }
 
 interface EngineCredential {
@@ -236,7 +240,14 @@ async function persistProgress(campaignId: number, state: EngineState, status?: 
 async function runOneBatch(campaignId: number, settings: CampaignSettings, state: EngineState): Promise<number> {
   const credCount = state.credentials.length
   const baseUrl = (useRuntimeConfig().public?.baseUrl || 'http://localhost:3000').replace(/\/$/, '')
-  const links = { unsubscribeUrl: `${baseUrl}/unsubscribe`, preferencesUrl: `${baseUrl}/preferences` }
+  const links = {
+    unsubscribeUrl: `${baseUrl}/unsubscribe`,
+    preferencesUrl: `${baseUrl}/preferences`,
+    // Same shortened offer link for every recipient in this run — generated
+    // once, up front, in the campaign editor (see offer-link.post.ts), not
+    // per-recipient.
+    offerUrl: settings.offerLinkUrl || undefined
+  }
 
   const assignments: { to: string, credIndex: number }[] = []
   const nextRecipient = (): string | undefined => {

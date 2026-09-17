@@ -11,6 +11,7 @@ const links = [
   { label: 'Campaigns', icon: 'i-lucide-send', to: '/campaigns' },
   { label: 'Offers', icon: 'i-lucide-badge-percent', to: '/offers' },
   { label: 'Reports', icon: 'i-lucide-bar-chart-3', to: '/reports' },
+  { label: 'Link Domains', icon: 'i-lucide-link', to: '/link-domains' },
   { label: 'Settings', icon: 'i-lucide-settings', to: '/settings' }
 ]
 

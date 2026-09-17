@@ -138,6 +138,23 @@ model Proxy {
   @@map("proxies")
 }
 
+// A domain you've bound to your own Sink link-shortener deployment on
+// Cloudflare. Sink link records aren't domain-scoped — the same slug
+// resolves under any domain routed to that one Worker — so this is purely a
+// client-side, campaign-selectable list of which hostname to use when
+// calling Sink's API / displaying the resulting short link for a given
+// campaign. Sink's own API token lives on AppSetting (one shared secret for
+// the whole Sink deployment, independent of domain).
+model LinkDomain {
+  id        Int      @id @default(autoincrement())
+  domain    String   @unique // e.g. promo.example.com — must already be bound to your Sink Worker
+  label     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("link_domains")
+}
+
 model CampaignLog {
   id              Int      @id @default(autoincrement())
   campaignId      Int
@@ -304,6 +321,11 @@ model AppSetting {
 
   maxbountyEmail    String?
   maxbountyPassword String?
+
+  // Shared Bearer token for a Sink (link shortener) deployment — one secret
+  // for the whole deployment, valid regardless of which bound LinkDomain is
+  // used to call its API.
+  sinkApiToken String?
 
   updatedAt DateTime @updatedAt
 

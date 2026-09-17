@@ -8,6 +8,7 @@ interface SettingsData {
   cloudflareAccountId: string
   maxbountyEmail: string
   maxbountyPassword: string
+  sinkApiToken: string
 }
 
 const { data } = await useFetch<SettingsData>('/api/settings')
@@ -21,7 +22,8 @@ const form = reactive<SettingsData>({
   cloudflareApiToken: '',
   cloudflareAccountId: '',
   maxbountyEmail: '',
-  maxbountyPassword: ''
+  maxbountyPassword: '',
+  sinkApiToken: ''
 })
 
 watch(data, (d) => {
@@ -52,6 +54,19 @@ async function testMaxBounty() {
     toast.add({ title: 'Test failed', description: err?.data?.statusMessage, color: 'error' })
   } finally {
     testingMaxBounty.value = false
+  }
+}
+
+const testingSink = ref(false)
+async function testSink() {
+  testingSink.value = true
+  try {
+    const res = await $fetch<{ ok: boolean, message: string }>('/api/settings/sink-test', { method: 'POST' })
+    toast.add({ title: res.ok ? 'Connection OK' : 'Connection failed', description: res.message, color: res.ok ? 'success' : 'error' })
+  } catch (err: any) {
+    toast.add({ title: 'Test failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    testingSink.value = false
   }
 }
 </script>
@@ -165,6 +180,44 @@ async function testMaxBounty() {
           icon="i-lucide-zap"
           :loading="testingMaxBounty"
           @click="testMaxBounty"
+        >
+          Test connection
+        </UButton>
+      </div>
+    </UCard>
+
+    <UCard>
+      <template #header>
+        <span class="font-medium">Sink (Link Shortener)</span>
+      </template>
+      <div class="flex flex-col gap-4">
+        <p class="text-sm text-muted">
+          Used to shorten + cloak offer tracking links from the campaign editor via your own
+          self-hosted Sink deployment. This token is the single <code>NUXT_SITE_TOKEN</code>
+          secret for your whole Sink deployment — it works the same regardless of which bound
+          domain is used. Manage the actual list of domains on the
+          <NuxtLink
+            to="/link-domains"
+            class="text-primary hover:underline"
+          >Link Domains</NuxtLink> page.
+        </p>
+        <UFormField
+          label="API Token"
+          class="max-w-md"
+        >
+          <UInput
+            v-model="form.sinkApiToken"
+            type="password"
+            class="w-full"
+          />
+        </UFormField>
+        <UButton
+          class="self-start"
+          variant="soft"
+          color="neutral"
+          icon="i-lucide-zap"
+          :loading="testingSink"
+          @click="testSink"
         >
           Test connection
         </UButton>

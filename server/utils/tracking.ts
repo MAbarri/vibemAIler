@@ -11,6 +11,18 @@ export interface ApplyTrackingOptions {
   trackClicks: boolean
 }
 
+// Placeholder tokens ({{email}}, {{unsubscribe_link}}, etc. — see
+// applyPlaceholders() in mailer.ts) are resolved AFTER this function runs, so
+// at this point an href containing one is still the literal `{{...}}` text,
+// not a real URL. If we let the rewriter below wrap it anyway, that literal
+// text gets percent-encoded into the tracking redirect's `u=` query param —
+// and the later substitution pass can never find `{{...}}` again to resolve
+// it, since it's no longer present verbatim anywhere in the document. Any
+// href containing one of these tokens (whole or just part of it, e.g.
+// `?email={{email}}`) is left completely untouched here instead, so
+// substitution can still resolve it correctly afterward.
+const PLACEHOLDER_HREF_RE = /{{\s*(email|unsubscribe_link|preferences_link|offer_link)\s*}}/i
+
 /**
  * Injects an open-tracking pixel and/or rewrites `<a href>` links to route
  * through the click-tracking redirect endpoint, for ONE recipient's copy of
@@ -34,6 +46,7 @@ export function applyTracking(html: string, token: string, baseUrl: string, opti
         const trimmed = href.trim()
         // Nothing meaningful to redirect through for these — leave as-is.
         if (/^(mailto:|tel:|#)/i.test(trimmed)) continue
+        if (PLACEHOLDER_HREF_RE.test(trimmed)) continue
         const redirectUrl = `${baseUrl}/t/c/${token}?u=${encodeURIComponent(trimmed)}`
         a.setAttribute('href', redirectUrl)
       }

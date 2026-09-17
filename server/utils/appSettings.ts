@@ -29,3 +29,11 @@ export async function getMaxBountyCredentials(): Promise<MaxBountyCredentials> {
   }
   return { email: settings.maxbountyEmail, password: settings.maxbountyPassword }
 }
+
+export async function getSinkApiToken(): Promise<string> {
+  const settings = await prisma.appSetting.findUnique({ where: { id: 1 } })
+  if (!settings?.sinkApiToken) {
+    throw createError({ statusCode: 400, statusMessage: 'Sink API token is not configured — set it on the Settings page first' })
+  }
+  return settings.sinkApiToken
+}

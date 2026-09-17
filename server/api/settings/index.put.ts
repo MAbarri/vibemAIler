@@ -8,6 +8,7 @@ export default defineEventHandler(async (event) => {
     cloudflareAccountId?: string
     maxbountyEmail?: string
     maxbountyPassword?: string
+    sinkApiToken?: string
   }>(event)
 
   const data = {
@@ -18,7 +19,8 @@ export default defineEventHandler(async (event) => {
     cloudflareApiToken: (body.cloudflareApiToken ?? '').trim(),
     cloudflareAccountId: (body.cloudflareAccountId ?? '').trim(),
     maxbountyEmail: (body.maxbountyEmail ?? '').trim(),
-    maxbountyPassword: (body.maxbountyPassword ?? '').trim()
+    maxbountyPassword: (body.maxbountyPassword ?? '').trim(),
+    sinkApiToken: (body.sinkApiToken ?? '').trim()
   }
 
   await prisma.appSetting.upsert({

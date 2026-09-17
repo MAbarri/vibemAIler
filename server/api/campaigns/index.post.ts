@@ -21,7 +21,11 @@ const DEFAULT_SETTINGS = {
   testTo: '',
   trackOpens: false,
   trackClicks: false,
-  recipientFilter: 'excludeUnsubscribed' as 'all' | 'excludeUnsubscribed' | 'openersOnly' | 'clickersOnly'
+  recipientFilter: 'excludeUnsubscribed' as 'all' | 'excludeUnsubscribed' | 'openersOnly' | 'clickersOnly',
+  offerId: null as number | null,
+  linkDomainId: null as number | null,
+  offerLinkSlug: '',
+  offerLinkUrl: ''
 }
 
 export default defineEventHandler(async (event) => {

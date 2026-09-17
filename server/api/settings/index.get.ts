@@ -9,6 +9,7 @@ export default defineEventHandler(async () => {
     cloudflareApiToken: settings?.cloudflareApiToken || '',
     cloudflareAccountId: settings?.cloudflareAccountId || '',
     maxbountyEmail: settings?.maxbountyEmail || '',
-    maxbountyPassword: settings?.maxbountyPassword || ''
+    maxbountyPassword: settings?.maxbountyPassword || '',
+    sinkApiToken: settings?.sinkApiToken || ''
   }
 })

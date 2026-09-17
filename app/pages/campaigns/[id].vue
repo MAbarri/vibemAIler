@@ -23,6 +23,10 @@ interface CampaignSettings {
   trackOpens?: boolean
   trackClicks?: boolean
   recipientFilter?: 'all' | 'excludeUnsubscribed' | 'openersOnly' | 'clickersOnly'
+  offerId?: number | null
+  linkDomainId?: number | null
+  offerLinkSlug?: string
+  offerLinkUrl?: string
 }
 
 interface CampaignData {
@@ -94,11 +98,15 @@ const { data: senderLists } = await useFetch<{
   smtpSecure: boolean
 }[]>('/api/senders')
 const { data: proxies } = await useFetch<{ id: number, name: string, url: string }[]>('/api/proxies')
+const { data: offers } = await useFetch<{ id: number, name: string, status: string, campaignId: number }[]>('/api/offers')
+const { data: linkDomains } = await useFetch<{ id: number, domain: string, label: string | null }[]>('/api/link-domains')
 
 const listOptions = computed(() => (lists.value || []).map(l => ({ label: `${l.name} (${l.count})`, value: l.id })))
 const selectedList = computed(() => (lists.value || []).find(l => l.id === form.listId))
 const senderListOptions = computed(() => (senderLists.value || []).map(s => ({ label: `${s.name} (${s.count - s.bannedCount} active)`, value: s.id })))
 const proxyOptions = computed(() => (proxies.value || []).map(p => ({ label: `${p.name} (${p.url.replace(/:\/\/.*@/, '://***@')})`, value: p.id })))
+const offerOptions = computed(() => (offers.value || []).map(o => ({ label: `${o.name} (${o.status})`, value: o.id })))
+const linkDomainOptions = computed(() => (linkDomains.value || []).map(d => ({ label: d.label ? `${d.domain} — ${d.label}` : d.domain, value: d.id })))
 
 const recipientFilterOptions = [
   { label: 'All', value: 'all' },
@@ -146,7 +154,11 @@ const form = reactive<CampaignSettings>({
   testTo: '',
   trackOpens: false,
   trackClicks: false,
-  recipientFilter: 'excludeUnsubscribed'
+  recipientFilter: 'excludeUnsubscribed',
+  offerId: null,
+  linkDomainId: null,
+  offerLinkSlug: '',
+  offerLinkUrl: ''
 })
 const nameEdit = ref('')
 
@@ -169,6 +181,33 @@ watch(() => campaign.value?.id, (newId, oldId) => {
 }, { immediate: true })
 
 const editable = computed(() => !['running', 'paused'].includes(campaign.value?.status || ''))
+
+// ---------- Offer link (MaxBounty offer → Sink short link) ----------
+
+const generatingOfferLink = ref(false)
+async function generateOfferLink() {
+  if (!form.offerId || !form.linkDomainId) return
+  generatingOfferLink.value = true
+  try {
+    const res = await $fetch<{ offerLinkUrl: string }>(`/api/campaigns/${id.value}/offer-link`, {
+      method: 'POST',
+      body: { offerId: form.offerId, linkDomainId: form.linkDomainId }
+    })
+    form.offerLinkUrl = res.offerLinkUrl
+    toast.add({ title: 'Offer link ready', description: res.offerLinkUrl, color: 'success' })
+    await refreshCampaign()
+  } catch (err: any) {
+    toast.add({ title: 'Failed to generate offer link', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    generatingOfferLink.value = false
+  }
+}
+
+async function copyOfferLink() {
+  if (!form.offerLinkUrl) return
+  await navigator.clipboard.writeText(form.offerLinkUrl)
+  toast.add({ title: 'Copied to clipboard', color: 'success' })
+}
 
 const saving = ref(false)
 async function saveSettings() {
@@ -503,10 +542,77 @@ const activeTab = ref('text')
       </div>
     </UCard>
 
+    <!-- Offer link -->
+    <UCard>
+      <template #header>
+        <span class="font-medium">3. Offer link (optional)</span>
+      </template>
+      <div class="flex flex-col gap-4">
+        <p class="text-sm text-muted">
+          Pick a synced MaxBounty offer and one of your Sink-bound domains, then generate a
+          shortened, cloaked tracking link — use <code>&#123;&#123;offer_link&#125;&#125;</code> anywhere in
+          the subject/text/HTML below to insert it.
+        </p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <UFormField label="Offer">
+            <USelectMenu
+              :model-value="form.offerId ?? undefined"
+              :items="offerOptions"
+              value-key="value"
+              :disabled="!editable"
+              class="w-full"
+              placeholder="Select an offer"
+              @update:model-value="(v) => (form.offerId = v ?? null)"
+            />
+            <p v-if="offerOptions.length === 0" class="text-xs text-muted mt-1.5">
+              No offers synced yet. <NuxtLink to="/offers" class="text-primary hover:underline">Sync some</NuxtLink> first.
+            </p>
+          </UFormField>
+          <UFormField label="Link domain">
+            <USelectMenu
+              :model-value="form.linkDomainId ?? undefined"
+              :items="linkDomainOptions"
+              value-key="value"
+              :disabled="!editable"
+              class="w-full"
+              placeholder="Select a domain"
+              @update:model-value="(v) => (form.linkDomainId = v ?? null)"
+            />
+            <p v-if="linkDomainOptions.length === 0" class="text-xs text-muted mt-1.5">
+              No link domains yet. <NuxtLink to="/link-domains" class="text-primary hover:underline">Add one</NuxtLink> first.
+            </p>
+          </UFormField>
+        </div>
+        <UButton
+          class="self-start"
+          icon="i-lucide-link"
+          :loading="generatingOfferLink"
+          :disabled="!editable || !form.offerId || !form.linkDomainId"
+          @click="generateOfferLink"
+        >
+          {{ form.offerLinkUrl ? 'Refresh offer link' : 'Generate offer link' }}
+        </UButton>
+        <div
+          v-if="form.offerLinkUrl"
+          class="flex items-center gap-2 rounded-lg border border-default bg-elevated/50 px-3 py-2"
+        >
+          <span class="text-sm font-mono truncate">{{ form.offerLinkUrl }}</span>
+          <UButton
+            icon="i-lucide-copy"
+            size="xs"
+            variant="ghost"
+            color="neutral"
+            class="ml-auto shrink-0"
+            @click="copyOfferLink"
+          />
+        </div>
+      </div>
+    </UCard>
+
     <!-- Message -->
     <UCard>
       <template #header>
-        <span class="font-medium">3. Message</span>
+        <span class="font-medium">4. Message</span>
       </template>
       <div class="flex flex-col gap-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -536,7 +642,7 @@ const activeTab = ref('text')
           <UInput
             v-model="form.subject"
             :disabled="!editable"
-            placeholder="Supports {{email}}"
+            placeholder="Supports {{email}}, {{offer_link}}"
             class="w-full"
           />
         </UFormField>
@@ -577,7 +683,7 @@ const activeTab = ref('text')
               :disabled="!editable"
               :rows="10"
               class="w-full font-mono"
-              placeholder="Plain text body. Supports {{email}}."
+              placeholder="Plain text body. Supports {{email}}, {{offer_link}}."
             />
             <UTextarea
               v-else
@@ -585,7 +691,7 @@ const activeTab = ref('text')
               :disabled="!editable"
               :rows="14"
               class="w-full font-mono"
-              placeholder="HTML body. Supports {{email}}."
+              placeholder="HTML body. Supports {{email}}, {{offer_link}}."
             />
           </template>
         </UTabs>
@@ -622,7 +728,7 @@ const activeTab = ref('text')
     <!-- Test send -->
     <UCard>
       <template #header>
-        <span class="font-medium">4. Test send</span>
+        <span class="font-medium">5. Test send</span>
       </template>
       <div class="flex flex-col gap-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -665,7 +771,7 @@ const activeTab = ref('text')
     <!-- Campaign controls -->
     <UCard>
       <template #header>
-        <span class="font-medium">5. Campaign</span>
+        <span class="font-medium">6. Campaign</span>
       </template>
       <div class="flex flex-col gap-4">
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
