@@ -300,6 +300,13 @@ server {
     ssl_certificate     $ORIGIN_CERT;
     ssl_certificate_key $ORIGIN_KEY;
 
+    # Large CSV list/credential uploads are sent as a single request body —
+    # raise the default 1m limit so those don't get rejected with 413, and
+    # give the backend enough time to parse + bulk-insert large lists before
+    # Nginx gives up on it with a 504.
+    client_max_body_size 100m;
+    client_body_timeout 300s;
+
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
@@ -309,6 +316,8 @@ server {
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
     }
 }
 EOF

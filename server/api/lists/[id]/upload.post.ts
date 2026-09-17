@@ -15,11 +15,18 @@ export default defineEventHandler(async (event) => {
   // Cross-check against the global suppression list so newly-uploaded
   // recipients who already unsubscribed elsewhere are flagged immediately,
   // rather than only being caught the first time a campaign tries to send.
-  const suppressed = await prisma.emailPreference.findMany({
-    where: { unsubscribed: true, email: { in: Array.from(new Set(emails.map(e => e.toLowerCase()))) } },
-    select: { email: true }
-  })
-  const suppressedSet = new Set(suppressed.map(s => s.email))
+  // Chunked the same way as the insert below — a single IN (...) built from
+  // every uploaded email at once doesn't scale to large lists (risks hitting
+  // Postgres's bind-parameter limits, or just being slow).
+  const uniqueLowerEmails = Array.from(new Set(emails.map(e => e.toLowerCase())))
+  const suppressedSet = new Set<string>()
+  for (const batch of chunk(uniqueLowerEmails, 5000)) {
+    const suppressed = await prisma.emailPreference.findMany({
+      where: { unsubscribed: true, email: { in: batch } },
+      select: { email: true }
+    })
+    for (const s of suppressed) suppressedSet.add(s.email)
+  }
 
   let inserted = 0
   let alreadyUnsubscribed = 0
