@@ -1,4 +1,5 @@
 import type { NamecheapCredentials } from './namecheap'
+import type { MaxBountyCredentials } from './maxbounty'
 
 export async function getNamecheapCredentials(): Promise<NamecheapCredentials> {
   const settings = await prisma.appSetting.findUnique({ where: { id: 1 } })
@@ -19,4 +20,12 @@ export async function getCloudflareCredentials(): Promise<{ token: string, accou
     throw createError({ statusCode: 400, statusMessage: 'Cloudflare API credentials are not fully configured — set them on the Settings page first' })
   }
   return { token: settings.cloudflareApiToken, accountId: settings.cloudflareAccountId }
+}
+
+export async function getMaxBountyCredentials(): Promise<MaxBountyCredentials> {
+  const settings = await prisma.appSetting.findUnique({ where: { id: 1 } })
+  if (!settings?.maxbountyEmail || !settings.maxbountyPassword) {
+    throw createError({ statusCode: 400, statusMessage: 'MaxBounty API credentials are not fully configured — set them on the Settings page first' })
+  }
+  return { email: settings.maxbountyEmail, password: settings.maxbountyPassword }
 }

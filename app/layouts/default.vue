@@ -9,6 +9,8 @@ const links = [
   { label: 'Proxies', icon: 'i-lucide-shuffle', to: '/proxies' },
   { label: 'Domains', icon: 'i-lucide-globe', to: '/domains' },
   { label: 'Campaigns', icon: 'i-lucide-send', to: '/campaigns' },
+  { label: 'Offers', icon: 'i-lucide-badge-percent', to: '/offers' },
+  { label: 'Reports', icon: 'i-lucide-bar-chart-3', to: '/reports' },
   { label: 'Settings', icon: 'i-lucide-settings', to: '/settings' }
 ]
 

@@ -7,6 +7,8 @@ export default defineEventHandler(async () => {
     namecheapUsername: settings?.namecheapUsername || '',
     namecheapClientIp: settings?.namecheapClientIp || '',
     cloudflareApiToken: settings?.cloudflareApiToken || '',
-    cloudflareAccountId: settings?.cloudflareAccountId || ''
+    cloudflareAccountId: settings?.cloudflareAccountId || '',
+    maxbountyEmail: settings?.maxbountyEmail || '',
+    maxbountyPassword: settings?.maxbountyPassword || ''
   }
 })

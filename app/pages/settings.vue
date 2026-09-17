@@ -6,6 +6,8 @@ interface SettingsData {
   namecheapClientIp: string
   cloudflareApiToken: string
   cloudflareAccountId: string
+  maxbountyEmail: string
+  maxbountyPassword: string
 }
 
 const { data } = await useFetch<SettingsData>('/api/settings')
@@ -17,7 +19,9 @@ const form = reactive<SettingsData>({
   namecheapUsername: '',
   namecheapClientIp: '',
   cloudflareApiToken: '',
-  cloudflareAccountId: ''
+  cloudflareAccountId: '',
+  maxbountyEmail: '',
+  maxbountyPassword: ''
 })
 
 watch(data, (d) => {
@@ -35,6 +39,19 @@ async function save() {
     toast.add({ title: 'Save failed', description: err?.data?.statusMessage, color: 'error' })
   } finally {
     saving.value = false
+  }
+}
+
+const testingMaxBounty = ref(false)
+async function testMaxBounty() {
+  testingMaxBounty.value = true
+  try {
+    const res = await $fetch<{ ok: boolean, message: string }>('/api/settings/maxbounty-test', { method: 'POST' })
+    toast.add({ title: res.ok ? 'Connection OK' : 'Connection failed', description: res.message, color: res.ok ? 'success' : 'error' })
+  } catch (err: any) {
+    toast.add({ title: 'Test failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    testingMaxBounty.value = false
   }
 }
 </script>
@@ -111,6 +128,46 @@ async function save() {
             />
           </UFormField>
         </div>
+      </div>
+    </UCard>
+
+    <UCard>
+      <template #header>
+        <span class="font-medium">MaxBounty API</span>
+      </template>
+      <div class="flex flex-col gap-4">
+        <p class="text-sm text-muted">
+          Used to browse/sync affiliate offers, fetch tracking links, and pull performance
+          reports on the Offers/Reports pages. These are your regular MaxBounty affiliate
+          login credentials — the API token itself is fetched and cached automatically
+          (it expires every 2 hours).
+        </p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <UFormField label="Email">
+            <UInput
+              v-model="form.maxbountyEmail"
+              type="email"
+              class="w-full"
+            />
+          </UFormField>
+          <UFormField label="Password">
+            <UInput
+              v-model="form.maxbountyPassword"
+              type="password"
+              class="w-full"
+            />
+          </UFormField>
+        </div>
+        <UButton
+          class="self-start"
+          variant="soft"
+          color="neutral"
+          icon="i-lucide-zap"
+          :loading="testingMaxBounty"
+          @click="testMaxBounty"
+        >
+          Test connection
+        </UButton>
       </div>
     </UCard>
 

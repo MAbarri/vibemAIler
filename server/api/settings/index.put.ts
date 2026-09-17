@@ -6,6 +6,8 @@ export default defineEventHandler(async (event) => {
     namecheapClientIp?: string
     cloudflareApiToken?: string
     cloudflareAccountId?: string
+    maxbountyEmail?: string
+    maxbountyPassword?: string
   }>(event)
 
   const data = {
@@ -14,7 +16,9 @@ export default defineEventHandler(async (event) => {
     namecheapUsername: (body.namecheapUsername ?? '').trim(),
     namecheapClientIp: (body.namecheapClientIp ?? '').trim(),
     cloudflareApiToken: (body.cloudflareApiToken ?? '').trim(),
-    cloudflareAccountId: (body.cloudflareAccountId ?? '').trim()
+    cloudflareAccountId: (body.cloudflareAccountId ?? '').trim(),
+    maxbountyEmail: (body.maxbountyEmail ?? '').trim(),
+    maxbountyPassword: (body.maxbountyPassword ?? '').trim()
   }
 
   await prisma.appSetting.upsert({

@@ -101,19 +101,19 @@ model Campaign {
   settings Json @default("{}")
 
   // Live/resumable engine state
-  queueIndex      Int   @default(0)
-  rrPointer       Int   @default(0)
-  credentialQuota Json  @default("{}") // { [senderCredentialId]: remainingQuota }
-  retryQueue      Json  @default("[]") // string[] recipient emails bumped back after a mid-wave ban
-  sentCount       Int   @default(0)
-  failedCount     Int   @default(0)
-  skippedCount    Int   @default(0)
-  total           Int   @default(0)
+  queueIndex      Int     @default(0)
+  rrPointer       Int     @default(0)
+  credentialQuota Json    @default("{}") // { [senderCredentialId]: remainingQuota }
+  retryQueue      Json    @default("[]") // string[] recipient emails bumped back after a mid-wave ban
+  sentCount       Int     @default(0)
+  failedCount     Int     @default(0)
+  skippedCount    Int     @default(0)
+  total           Int     @default(0)
   errorMessage    String?
   // Unique-recipient counts (not raw hit counts) for the current/latest run —
   // mirrors sentCount/failedCount's "current run" semantics, reset on start().
-  openedCount     Int   @default(0)
-  clickedCount    Int   @default(0)
+  openedCount     Int     @default(0)
+  clickedCount    Int     @default(0)
 
   createdAt DateTime      @default(now())
   updatedAt DateTime      @updatedAt
@@ -157,9 +157,9 @@ model CampaignLog {
 // runs and where each one left off, instead of the current running/live
 // counters on Campaign being overwritten every time start() is called again.
 model CampaignRun {
-  id         Int       @id @default(autoincrement())
+  id         Int      @id @default(autoincrement())
   campaignId Int
-  campaign   Campaign  @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  campaign   Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
   status String @default("running") // running | paused | done | cancelled | error
 
@@ -231,7 +231,7 @@ model EmailPreference {
   // Freeform, e.g. { "reducedFrequency": true } — kept as JSON since the set
   // of real preferences isn't defined yet; add fields here as needed without
   // another migration.
-  preferences Json @default("{}")
+  preferences    Json      @default("{}")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -298,7 +298,61 @@ model AppSetting {
   cloudflareApiToken  String?
   cloudflareAccountId String?
 
+  maxbountyEmail    String?
+  maxbountyPassword String?
+
   updatedAt DateTime @updatedAt
 
   @@map("app_settings")
+}
+
+// Local cache of MaxBounty affiliate campaigns ("offers"), populated by a
+// manual sync against GET /campaigns/{list}. Summary fields (name, status,
+// defaultRate, rateType, thumbnail, highlight) come from that list endpoint;
+// the rest are only populated once the offer's detail page fetches
+// GET /campaign/{id} (lastDetailFetchAt tracks that separately from
+// lastSyncedAt, since detail fetches are lazy/on-demand, not part of sync).
+// Tracking links are NOT persisted here — they depend on creative_id/subN
+// params chosen at send time, so they're always fetched live from
+// POST /trackinglink instead of cached.
+model AffiliateOffer {
+  id         Int    @id @default(autoincrement())
+  campaignId Int    @unique // MaxBounty's own campaign_id
+  name       String
+  status     String @default("Active") // Active | Paused | ... (MaxBounty's campaign status)
+
+  defaultRate Float?
+  rateType    String?
+  thumbnail   String?
+  highlight   String? // Y | N, as returned by MaxBounty
+
+  bookmarked Boolean @default(false) // local mirror of MaxBounty's bookmark, kept in sync via addBookmark/removeBookmark calls
+
+  // --- Detail fields, from GET /campaign/{id}, populated lazily ---
+  description             String?
+  keywords                String?
+  trackingType            String? // S = server, I = iFrame, L = pixel
+  epc                     Float?
+  geoFiltering            Boolean?
+  osFiltering             Boolean?
+  desktopTraffic          Boolean?
+  mobileTraffic           Boolean?
+  affiliateCampaignStatus String?
+  landingPageSample       String?
+  dailyCap                String?
+  expiryDate              String?
+  allowedCountries        Json? // string[]
+  allowedTrafficTypes     Json? // { [trafficType]: 'Y' | 'N' }
+  commission              Json? // { name, rate, rateType, defaultRate, description, status, conversionType }
+  dayparting              Json?
+
+  lastSyncedAt      DateTime?
+  lastDetailFetchAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([bookmarked])
+  @@map("affiliate_offers")
 }
