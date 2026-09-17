@@ -117,8 +117,12 @@ const moving = ref(false)
 async function moveToCloudflare() {
   moving.value = true
   try {
-    await $fetch(`/api/domains/${id.value}/move-to-cloudflare`, { method: 'POST' })
-    toast.add({ title: 'Zone created — nameservers updated on Namecheap', color: 'success' })
+    const res = await $fetch<{ publishedRecords: number }>(`/api/domains/${id.value}/move-to-cloudflare`, { method: 'POST' })
+    toast.add({
+      title: 'Zone created — nameservers updated on Namecheap',
+      description: res.publishedRecords ? `${res.publishedRecords} DNS record(s) published to the new zone first` : undefined,
+      color: 'success'
+    })
     await refresh()
     await lookupNameservers()
   } catch (err: any) {
@@ -267,6 +271,24 @@ async function importFromCloudflare() {
     toast.add({ title: 'Import failed', description: err?.data?.statusMessage, color: 'error' })
   } finally {
     importing.value = false
+  }
+}
+
+const scanning = ref(false)
+async function scanDns() {
+  scanning.value = true
+  try {
+    const res = await $fetch<{ found: number, added: number, skipped: number }>(`/api/domains/${id.value}/dns-records/scan`, { method: 'POST' })
+    toast.add({
+      title: `Scan found ${res.found} record(s)`,
+      description: `${res.added} added as drafts below${res.skipped ? `, ${res.skipped} already tracked` : ''} — review before moving to Cloudflare`,
+      color: 'success'
+    })
+    await refresh()
+  } catch (err: any) {
+    toast.add({ title: 'Scan failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    scanning.value = false
   }
 }
 
@@ -467,6 +489,16 @@ const publishStatusColor: Record<string, string> = { draft: 'neutral', published
               size="xs"
               variant="soft"
               color="neutral"
+              icon="i-lucide-search"
+              :loading="scanning"
+              @click="scanDns"
+            >
+              Scan DNS
+            </UButton>
+            <UButton
+              size="xs"
+              variant="soft"
+              color="neutral"
               :disabled="!domain.cloudflareZoneId"
               :loading="importing"
               @click="importFromCloudflare"
@@ -497,8 +529,11 @@ const publishStatusColor: Record<string, string> = { draft: 'neutral', published
         v-if="!domain.cloudflareZoneId"
         class="text-sm text-muted mb-4"
       >
-        Move this domain to Cloudflare first to be able to publish records — you can still draft
-        them here beforehand.
+        Recommended: click <strong>Scan DNS</strong> to auto-detect your domain's current records
+        (best-effort — root A/AAAA/MX/TXT, common subdomains, DMARC, common DKIM selectors),
+        review/edit them below, then click <strong>Move to Cloudflare</strong> — it publishes
+        every record here to the new zone first, and only switches nameservers once all of them
+        are confirmed live.
       </p>
 
       <div
