@@ -48,23 +48,68 @@ async function saveName() {
 
 const uploadFile = ref<File | null>(null)
 const uploading = ref(false)
+const uploadProgress = ref<{ batch: number, totalBatches: number } | null>(null)
+
+// Sent as separate sequential requests rather than one giant body: a single
+// multi-MB request for a very large list can take longer to fully process
+// than a CDN/reverse-proxy in front of this app is willing to wait for the
+// origin to respond (Cloudflare in particular has a hard ~100s edge timeout
+// that isn't configurable from our side) — chunking keeps each individual
+// request fast regardless of overall list size. Safe to re-run/resume too:
+// the backend skips recipients already on the list (unique per list+email),
+// so retrying after a failed/partial upload only adds what's still missing.
+const UPLOAD_BATCH_LINES = 50000
+
 async function uploadCsv() {
   if (!uploadFile.value) return
   uploading.value = true
+  uploadProgress.value = null
+
+  let totalInserted = 0
+  let totalDuplicatesSkipped = 0
+  let totalAlreadyUnsubscribed = 0
+
   try {
     const content = await uploadFile.value.text()
-    const res = await $fetch<{ inserted: number, alreadyUnsubscribed: number }>(`/api/lists/${id.value}/upload`, { method: 'POST', body: { content } })
+    const lines = content.split(/\r?\n/).filter(l => l.trim().length > 0)
+    if (lines.length === 0) {
+      toast.add({ title: 'Upload failed', description: 'File appears to be empty', color: 'error' })
+      return
+    }
+
+    const totalBatches = Math.ceil(lines.length / UPLOAD_BATCH_LINES)
+    for (let i = 0; i < totalBatches; i++) {
+      uploadProgress.value = { batch: i + 1, totalBatches }
+      const batchLines = lines.slice(i * UPLOAD_BATCH_LINES, (i + 1) * UPLOAD_BATCH_LINES)
+      const res = await $fetch<{ inserted: number, alreadyUnsubscribed: number, duplicatesSkipped: number }>(
+        `/api/lists/${id.value}/upload`,
+        { method: 'POST', body: { content: batchLines.join('\n') } }
+      )
+      totalInserted += res.inserted
+      totalDuplicatesSkipped += res.duplicatesSkipped
+      totalAlreadyUnsubscribed += res.alreadyUnsubscribed
+    }
+
+    const descriptionParts = []
+    if (totalAlreadyUnsubscribed) descriptionParts.push(`${totalAlreadyUnsubscribed} were already unsubscribed and flagged accordingly`)
+    if (totalDuplicatesSkipped) descriptionParts.push(`${totalDuplicatesSkipped} were already on this list and skipped`)
+
     toast.add({
-      title: `Added ${res.inserted} recipients`,
-      description: res.alreadyUnsubscribed ? `${res.alreadyUnsubscribed} were already unsubscribed and flagged accordingly` : undefined,
+      title: `Added ${totalInserted} recipients`,
+      description: descriptionParts.join('; ') || undefined,
       color: 'success'
     })
     uploadFile.value = null
-    await refresh()
   } catch (err: any) {
-    toast.add({ title: 'Upload failed', description: err?.data?.statusMessage, color: 'error' })
+    toast.add({
+      title: 'Upload failed partway through',
+      description: `${totalInserted} recipients were added before the error — you can safely retry with the same file, already-added ones will be skipped. (${err?.data?.statusMessage || err.message})`,
+      color: 'error'
+    })
   } finally {
     uploading.value = false
+    uploadProgress.value = null
+    await refresh()
   }
 }
 
@@ -144,6 +189,18 @@ const columns: TableColumn<RecipientRow>[] = [
             >
               Upload
             </UButton>
+          </div>
+          <div
+            v-if="uploadProgress"
+            class="flex flex-col gap-1 mt-2"
+          >
+            <span class="text-xs text-muted">
+              Uploading batch {{ uploadProgress.batch }}/{{ uploadProgress.totalBatches }}...
+            </span>
+            <UProgress
+              :model-value="uploadProgress.batch"
+              :max="uploadProgress.totalBatches"
+            />
           </div>
         </UFormField>
 

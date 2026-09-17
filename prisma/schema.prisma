@@ -48,8 +48,12 @@ model ListRecipient {
 
   sends EmailSend[]
 
-  @@index([listId])
-  @@index([listId, email])
+  // A recipient can only appear once per list — protects against
+  // double-emailing the same address in a campaign, and makes CSV uploads
+  // safely re-runnable (a retried/resumed upload just skips rows that are
+  // already there instead of duplicating them). Also covers listId-only
+  // lookups (leftmost-prefix), so no separate @@index([listId]) is needed.
+  @@unique([listId, email])
   @@map("list_recipients")
 }
 

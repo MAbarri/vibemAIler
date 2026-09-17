@@ -11,10 +11,13 @@ export default defineEventHandler(async (event) => {
   if (body.content && body.content.trim()) {
     const emails = parseEmailList(body.content)
     for (const batch of chunk(emails, 5000)) {
-      await prisma.listRecipient.createMany({
-        data: batch.map(email => ({ listId: list.id, email }))
+      const result = await prisma.listRecipient.createMany({
+        data: batch.map(email => ({ listId: list.id, email })),
+        // The pasted content itself could contain a duplicate line — skip
+        // rather than error, consistent with the CSV upload endpoint.
+        skipDuplicates: true
       })
-      inserted += batch.length
+      inserted += result.count
     }
   }
 

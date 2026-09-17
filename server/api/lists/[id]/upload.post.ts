@@ -29,24 +29,35 @@ export default defineEventHandler(async (event) => {
   }
 
   let inserted = 0
+  let duplicatesSkipped = 0
   let alreadyUnsubscribed = 0
   const now = new Date()
   for (const batch of chunk(emails, 5000)) {
-    await prisma.listRecipient.createMany({
+    // Counted against every attempted email in this batch, not just the ones
+    // that end up actually inserted below — this answers "how many of the
+    // emails you just uploaded are on the suppression list", which is true
+    // regardless of whether the row was a fresh insert or already existed.
+    alreadyUnsubscribed += batch.filter(email => suppressedSet.has(email.toLowerCase())).length
+
+    const result = await prisma.listRecipient.createMany({
       data: batch.map((email) => {
         const isSuppressed = suppressedSet.has(email.toLowerCase())
-        if (isSuppressed) alreadyUnsubscribed++
         return {
           listId: id,
           email,
           ...(isSuppressed ? { unsubscribed: true, unsubscribedAt: now } : {})
         }
-      })
+      }),
+      // A recipient can only appear once per list (unique constraint) —
+      // skip rows that are already there instead of erroring, so a
+      // retried/resumed upload of the same file only adds what's missing.
+      skipDuplicates: true
     })
-    inserted += batch.length
+    inserted += result.count
+    duplicatesSkipped += batch.length - result.count
   }
 
   await prisma.list.update({ where: { id }, data: { updatedAt: new Date() } })
 
-  return { inserted, alreadyUnsubscribed }
+  return { inserted, alreadyUnsubscribed, duplicatesSkipped }
 })
