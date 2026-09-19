@@ -50,6 +50,20 @@ async function confirmDelete() {
   }
 }
 
+const duplicatingId = ref<number | null>(null)
+async function duplicateCampaign(row: CampaignRow) {
+  duplicatingId.value = row.id
+  try {
+    const res = await $fetch<{ id: number }>(`/api/campaigns/${row.id}/duplicate`, { method: 'POST' })
+    toast.add({ title: 'Campaign duplicated', color: 'success' })
+    await navigateTo(`/campaigns/${res.id}`)
+  } catch (err: any) {
+    toast.add({ title: 'Failed to duplicate', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    duplicatingId.value = null
+  }
+}
+
 const statusColor: Record<string, string> = {
   draft: 'neutral',
   running: 'success',
@@ -130,6 +144,14 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
       </template>
       <template #actions-cell="{ row }">
         <div class="flex justify-end gap-1">
+          <UButton
+            icon="i-lucide-copy"
+            variant="ghost"
+            color="neutral"
+            size="xs"
+            :loading="duplicatingId === row.original.id"
+            @click="duplicateCampaign(row.original)"
+          />
           <UButton
             icon="i-lucide-trash-2"
             variant="ghost"

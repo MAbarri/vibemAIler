@@ -1,6 +1,6 @@
 import { getTrackingLink } from '../../../utils/maxbounty'
 import { getMaxBountyCredentials, getSinkApiToken } from '../../../utils/appSettings'
-import { createOrUpdateSinkLink } from '../../../utils/sink'
+import { createOrUpdateSinkLink, deleteSinkLink } from '../../../utils/sink'
 
 export default defineEventHandler(async (event) => {
   const id = Number(getRouterParam(event, 'id'))
@@ -37,10 +37,21 @@ export default defineEventHandler(async (event) => {
   }
 
   const existingSettings = campaign.settings as Record<string, unknown>
-  // Reuse the same slug across regenerations (even across a domain switch —
-  // Sink links aren't domain-scoped) so the short URL already embedded in
-  // this campaign's content, if any, keeps working after a refresh.
-  const existingSlug = typeof existingSettings.offerLinkSlug === 'string' ? existingSettings.offerLinkSlug : undefined
+  // Only reuse the existing slug (in-place update via PUT /api/link/edit) when
+  // this is a true "refresh" of the exact same offer/domain/cloaking combo
+  // (e.g. re-pulling a fresh MaxBounty tracking link with rotating params) —
+  // that's the one case where keeping the same short URL alive matters,
+  // since it may already be embedded in previously-sent content. If the
+  // offer, link domain, or cloaking setting actually changed, that's a
+  // materially different link, so generate a brand new slug instead of
+  // silently repointing the old short URL to different content. The old
+  // Sink link (if any) is then best-effort deleted so it doesn't linger.
+  const sameOfferDomainCloaking = existingSettings.offerId === offerId
+    && existingSettings.linkDomainId === linkDomainId
+    && existingSettings.offerLinkCloaking === cloaking
+  const existingSlug = sameOfferDomainCloaking && typeof existingSettings.offerLinkSlug === 'string'
+    ? existingSettings.offerLinkSlug
+    : undefined
 
   let result
   try {
@@ -53,6 +64,17 @@ export default defineEventHandler(async (event) => {
     })
   } catch (err: any) {
     throw createError({ statusCode: 400, statusMessage: err.message })
+  }
+
+  // Clean up the previous link if we just replaced it with a new slug —
+  // best-effort, don't block on Sink being unreachable.
+  const previousSlug = typeof existingSettings.offerLinkSlug === 'string' ? existingSettings.offerLinkSlug : undefined
+  if (previousSlug && previousSlug !== result.slug) {
+    try {
+      await deleteSinkLink(linkDomain.domain, sinkToken, previousSlug)
+    } catch {
+      // Ignore — the new link was already created/updated successfully above.
+    }
   }
 
   const mergedSettings = {

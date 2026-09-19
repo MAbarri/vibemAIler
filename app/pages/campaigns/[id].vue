@@ -211,6 +211,20 @@ async function copyOfferLink() {
   toast.add({ title: 'Copied to clipboard', color: 'success' })
 }
 
+const duplicating = ref(false)
+async function duplicateCampaign() {
+  duplicating.value = true
+  try {
+    const res = await $fetch<{ id: number }>(`/api/campaigns/${id.value}/duplicate`, { method: 'POST' })
+    toast.add({ title: 'Campaign duplicated', color: 'success' })
+    await navigateTo(`/campaigns/${res.id}`)
+  } catch (err: any) {
+    toast.add({ title: 'Failed to duplicate', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    duplicating.value = false
+  }
+}
+
 const saving = ref(false)
 async function saveSettings() {
   saving.value = true
@@ -417,6 +431,15 @@ const activeTab = ref('text')
       >
         {{ campaign.status }}
       </UBadge>
+      <UButton
+        icon="i-lucide-copy"
+        variant="soft"
+        color="neutral"
+        :loading="duplicating"
+        @click="duplicateCampaign"
+      >
+        Duplicate
+      </UButton>
     </div>
 
     <UAlert
