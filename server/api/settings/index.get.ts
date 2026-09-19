@@ -10,6 +10,7 @@ export default defineEventHandler(async () => {
     cloudflareAccountId: settings?.cloudflareAccountId || '',
     maxbountyEmail: settings?.maxbountyEmail || '',
     maxbountyPassword: settings?.maxbountyPassword || '',
-    sinkApiToken: settings?.sinkApiToken || ''
+    sinkApiToken: settings?.sinkApiToken || '',
+    sinkWorkerScriptName: settings?.sinkWorkerScriptName || 'sink'
   }
 })

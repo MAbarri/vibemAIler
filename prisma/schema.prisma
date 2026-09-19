@@ -152,6 +152,14 @@ model LinkDomain {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  // Set only when this row was created via the "Link to Sink Shortener" flow
+  // on a Domain's page (server/api/domains/[id]/link-to-sink.post.ts), which
+  // binds the hostname to the Sink Worker as a Cloudflare Worker Custom
+  // Domain. Holds the id Cloudflare assigned to that binding so it can be
+  // best-effort unbound if this row is later deleted. Null for LinkDomain
+  // rows added manually (domain bound to the Worker out-of-band).
+  cloudflareWorkerDomainId String?
+
   @@map("link_domains")
 }
 
@@ -326,6 +334,12 @@ model AppSetting {
   // for the whole deployment, valid regardless of which bound LinkDomain is
   // used to call its API.
   sinkApiToken String?
+
+  // Cloudflare Worker script name for the Sink deployment (the "service"
+  // field required by Cloudflare's Worker Custom Domains API), used by the
+  // "Link to Sink Shortener" flow on a Domain's page. Defaults to "sink",
+  // matching the Sink project's own wrangler.jsonc `name`/package.json name.
+  sinkWorkerScriptName String? @default("sink")
 
   updatedAt DateTime @updatedAt
 

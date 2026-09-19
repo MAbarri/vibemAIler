@@ -37,3 +37,11 @@ export async function getSinkApiToken(): Promise<string> {
   }
   return settings.sinkApiToken
 }
+
+export async function getSinkWorkerScriptName(): Promise<string> {
+  const settings = await prisma.appSetting.findUnique({ where: { id: 1 } })
+  if (!settings?.sinkWorkerScriptName) {
+    throw createError({ statusCode: 400, statusMessage: 'Sink Worker script name is not configured — set it on the Settings page first' })
+  }
+  return settings.sinkWorkerScriptName
+}

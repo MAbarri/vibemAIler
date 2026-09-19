@@ -292,6 +292,44 @@ async function scanDns() {
   }
 }
 
+// ---------- Link to Sink Shortener ----------
+
+const linkSinkModalOpen = ref(false)
+const linkSinkSubdomain = ref('')
+const linkingSink = ref(false)
+
+const linkSinkPreview = computed(() => {
+  const sub = linkSinkSubdomain.value.trim().toLowerCase()
+  if (!sub || !domain.value) return ''
+  return `${sub}.${domain.value.name}`
+})
+
+function openLinkSinkModal() {
+  linkSinkSubdomain.value = ''
+  linkSinkModalOpen.value = true
+}
+
+async function confirmLinkSink() {
+  if (!linkSinkSubdomain.value.trim()) return
+  linkingSink.value = true
+  try {
+    const created = await $fetch<{ domain: string }>(`/api/domains/${id.value}/link-to-sink`, {
+      method: 'POST',
+      body: { subdomain: linkSinkSubdomain.value.trim() }
+    })
+    toast.add({
+      title: 'Linked to Sink Shortener',
+      description: `"${created.domain}" was added to your Link Domains list`,
+      color: 'success'
+    })
+    linkSinkModalOpen.value = false
+  } catch (err: any) {
+    toast.add({ title: 'Failed to link', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    linkingSink.value = false
+  }
+}
+
 const publishStatusColor: Record<string, string> = { draft: 'neutral', published: 'success', error: 'error' }
 </script>
 
@@ -474,6 +512,14 @@ const publishStatusColor: Record<string, string> = { draft: 'neutral', published
             @click="checkStatus"
           >
             Check status
+          </UButton>
+          <UButton
+            variant="soft"
+            icon="i-lucide-link"
+            :disabled="domain.moveStatus !== 'active'"
+            @click="openLinkSinkModal"
+          >
+            Link to Sink Shortener
           </UButton>
         </div>
       </div>
@@ -744,6 +790,54 @@ const publishStatusColor: Record<string, string> = { draft: 'neutral', published
             @click="confirmDeleteRecord"
           >
             Delete
+          </UButton>
+        </div>
+      </template>
+    </UModal>
+    <UModal
+      v-model:open="linkSinkModalOpen"
+      title="Link to Sink Shortener"
+    >
+      <template #body>
+        <div class="flex flex-col gap-4">
+          <p class="text-sm text-muted">
+            Enter the subdomain to bind to your Sink Worker as a Cloudflare Worker Custom Domain.
+            Cloudflare will provision the DNS record automatically — nothing else needs to be
+            configured. On success, it's added to your Link Domains list.
+          </p>
+          <UFormField
+            label="Subdomain"
+            hint="dots allowed, e.g. promo or go.promo"
+          >
+            <UInput
+              v-model="linkSinkSubdomain"
+              class="w-full font-mono"
+              placeholder="promo"
+            />
+          </UFormField>
+          <p
+            v-if="linkSinkPreview"
+            class="text-sm text-muted"
+          >
+            This will bind: <span class="font-mono font-medium">{{ linkSinkPreview }}</span>
+          </p>
+        </div>
+      </template>
+      <template #footer>
+        <div class="flex justify-end gap-2 w-full">
+          <UButton
+            variant="ghost"
+            color="neutral"
+            @click="linkSinkModalOpen = false"
+          >
+            Cancel
+          </UButton>
+          <UButton
+            :loading="linkingSink"
+            :disabled="!linkSinkSubdomain.trim()"
+            @click="confirmLinkSink"
+          >
+            Link
           </UButton>
         </div>
       </template>

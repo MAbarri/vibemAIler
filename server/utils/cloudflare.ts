@@ -88,3 +88,37 @@ export async function cloudflareUpdateDnsRecord(token: string, zoneId: string, r
 export async function cloudflareDeleteDnsRecord(token: string, zoneId: string, recordId: string): Promise<void> {
   await cloudflareRequest<{ id: string }>(token, `/zones/${zoneId}/dns_records/${recordId}`, { method: 'DELETE' })
 }
+
+export interface CloudflareWorkerDomain {
+  id: string
+  zone_id: string
+  zone_name: string
+  hostname: string
+  service: string
+  environment: string
+}
+
+/** Binds a hostname to a Worker script as a Cloudflare "Custom Domain" —
+ * this both creates the binding and auto-provisions the necessary DNS
+ * record on the given zone, so no separate DNS record needs to be created. */
+export async function cloudflareCreateWorkerCustomDomain(
+  token: string,
+  accountId: string,
+  input: { hostname: string, zoneId: string, service: string, environment?: string }
+): Promise<CloudflareWorkerDomain> {
+  return cloudflareRequest<CloudflareWorkerDomain>(token, `/accounts/${accountId}/workers/domains`, {
+    method: 'PUT',
+    body: {
+      hostname: input.hostname,
+      zone_id: input.zoneId,
+      service: input.service,
+      environment: input.environment || 'production'
+    }
+  })
+}
+
+/** Best-effort removal of a Worker Custom Domain binding. Callers should
+ * swallow errors from this (mirrors how DNS record deletes are handled). */
+export async function cloudflareDeleteWorkerCustomDomain(token: string, accountId: string, domainId: string): Promise<void> {
+  await cloudflareRequest<{ id: string }>(token, `/accounts/${accountId}/workers/domains/${domainId}`, { method: 'DELETE' })
+}

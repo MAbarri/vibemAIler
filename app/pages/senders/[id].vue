@@ -101,6 +101,20 @@ async function unban(cred: CredentialRow) {
   }
 }
 
+const unbanningAll = ref(false)
+async function unbanAll() {
+  unbanningAll.value = true
+  try {
+    const res = await $fetch<{ count: number }>(`/api/senders/${id.value}/unban-all`, { method: 'POST' })
+    toast.add({ title: `Unbanned ${res.count} credential${res.count === 1 ? '' : 's'}`, color: 'success' })
+    await refresh()
+  } catch (err: any) {
+    toast.add({ title: 'Unban all failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    unbanningAll.value = false
+  }
+}
+
 const deleteTarget = ref<CredentialRow | null>(null)
 async function confirmDelete() {
   if (!deleteTarget.value) return
@@ -232,7 +246,18 @@ const columns: TableColumn<CredentialRow>[] = [
 
     <UCard>
       <template #header>
-        <span class="font-medium">Credentials</span>
+        <div class="flex items-center justify-between">
+          <span class="font-medium">Credentials</span>
+          <UButton
+            size="xs"
+            variant="soft"
+            color="warning"
+            :loading="unbanningAll"
+            @click="unbanAll"
+          >
+            Unban all
+          </UButton>
+        </div>
       </template>
 
       <UTable

@@ -9,6 +9,7 @@ interface SettingsData {
   maxbountyEmail: string
   maxbountyPassword: string
   sinkApiToken: string
+  sinkWorkerScriptName: string
 }
 
 const { data } = await useFetch<SettingsData>('/api/settings')
@@ -23,7 +24,8 @@ const form = reactive<SettingsData>({
   cloudflareAccountId: '',
   maxbountyEmail: '',
   maxbountyPassword: '',
-  sinkApiToken: ''
+  sinkApiToken: '',
+  sinkWorkerScriptName: 'sink'
 })
 
 watch(data, (d) => {
@@ -126,7 +128,9 @@ async function testSink() {
         <p class="text-sm text-muted">
           Used to create zones and manage DNS records. The API Token needs Zone:Edit and
           DNS:Edit permissions on your account. Account ID is found on any domain's overview
-          page in the Cloudflare dashboard.
+          page in the Cloudflare dashboard. If you use the "Link to Sink Shortener" button on
+          a domain's page, the token also needs Workers Scripts:Edit / Workers Routes:Edit
+          permission to bind Worker Custom Domains.
         </p>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <UFormField label="API Token">
@@ -209,6 +213,17 @@ async function testSink() {
             v-model="form.sinkApiToken"
             type="password"
             class="w-full"
+          />
+        </UFormField>
+        <UFormField
+          label="Worker script name"
+          hint='Used by "Link to Sink Shortener" on a domain\'s page to bind a Worker Custom Domain'
+          class="max-w-md"
+        >
+          <UInput
+            v-model="form.sinkWorkerScriptName"
+            class="w-full font-mono"
+            placeholder="sink"
           />
         </UFormField>
         <UButton

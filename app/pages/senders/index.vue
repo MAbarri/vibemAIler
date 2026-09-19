@@ -52,6 +52,20 @@ async function confirmDelete() {
   }
 }
 
+const unbanningId = ref<number | null>(null)
+async function unbanAll(row: SenderListRow) {
+  unbanningId.value = row.id
+  try {
+    const res = await $fetch<{ count: number }>(`/api/senders/${row.id}/unban-all`, { method: 'POST' })
+    toast.add({ title: `Unbanned ${res.count} credential${res.count === 1 ? '' : 's'}`, color: 'success' })
+    await refresh()
+  } catch (err: any) {
+    toast.add({ title: 'Unban all failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    unbanningId.value = null
+  }
+}
+
 const columns: TableColumn<SenderListRow>[] = [
   { accessorKey: 'name', header: 'Name' },
   { accessorKey: 'count', header: 'Credentials' },
@@ -109,6 +123,16 @@ const columns: TableColumn<SenderListRow>[] = [
       </template>
       <template #actions-cell="{ row }">
         <div class="flex justify-end gap-1">
+          <UButton
+            v-if="row.original.bannedCount > 0"
+            size="xs"
+            variant="soft"
+            color="warning"
+            :loading="unbanningId === row.original.id"
+            @click="unbanAll(row.original)"
+          >
+            Unban all
+          </UButton>
           <UButton
             icon="i-lucide-download"
             variant="ghost"
