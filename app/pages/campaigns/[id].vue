@@ -27,6 +27,7 @@ interface CampaignSettings {
   linkDomainId?: number | null
   offerLinkSlug?: string
   offerLinkUrl?: string
+  offerLinkCloaking?: boolean
 }
 
 interface CampaignData {
@@ -158,7 +159,8 @@ const form = reactive<CampaignSettings>({
   offerId: null,
   linkDomainId: null,
   offerLinkSlug: '',
-  offerLinkUrl: ''
+  offerLinkUrl: '',
+  offerLinkCloaking: true
 })
 const nameEdit = ref('')
 
@@ -191,7 +193,7 @@ async function generateOfferLink() {
   try {
     const res = await $fetch<{ offerLinkUrl: string }>(`/api/campaigns/${id.value}/offer-link`, {
       method: 'POST',
-      body: { offerId: form.offerId, linkDomainId: form.linkDomainId }
+      body: { offerId: form.offerId, linkDomainId: form.linkDomainId, cloaking: form.offerLinkCloaking }
     })
     form.offerLinkUrl = res.offerLinkUrl
     toast.add({ title: 'Offer link ready', description: res.offerLinkUrl, color: 'success' })
@@ -550,8 +552,9 @@ const activeTab = ref('text')
       <div class="flex flex-col gap-4">
         <p class="text-sm text-muted">
           Pick a synced MaxBounty offer and one of your Sink-bound domains, then generate a
-          shortened, cloaked tracking link — use <code>&#123;&#123;offer_link&#125;&#125;</code> anywhere in
-          the subject/text/HTML below to insert it.
+          shortened tracking link — use <code>&#123;&#123;offer_link&#125;&#125;</code> anywhere in
+          the subject/text/HTML below to insert it. Cloaking is on by default (serves the offer
+          inline behind the short link); turn it off if you want a plain redirect instead.
         </p>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <UFormField label="Offer">
@@ -583,6 +586,15 @@ const activeTab = ref('text')
             </p>
           </UFormField>
         </div>
+        <UFormField
+          label="Cloaking"
+          hint="Serves the offer inline behind the short link instead of redirecting — disable to do a plain redirect instead"
+        >
+          <USwitch
+            v-model="form.offerLinkCloaking"
+            :disabled="!editable"
+          />
+        </UFormField>
         <UButton
           class="self-start"
           icon="i-lucide-link"

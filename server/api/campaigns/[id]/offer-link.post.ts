@@ -4,9 +4,10 @@ import { createOrUpdateSinkLink } from '../../../utils/sink'
 
 export default defineEventHandler(async (event) => {
   const id = Number(getRouterParam(event, 'id'))
-  const body = await readBody<{ offerId?: number, linkDomainId?: number }>(event)
+  const body = await readBody<{ offerId?: number, linkDomainId?: number, cloaking?: boolean }>(event)
   const offerId = Number(body.offerId)
   const linkDomainId = Number(body.linkDomainId)
+  const cloaking = body.cloaking ?? true
   if (!offerId) throw createError({ statusCode: 400, statusMessage: 'offerId is required' })
   if (!linkDomainId) throw createError({ statusCode: 400, statusMessage: 'linkDomainId is required' })
 
@@ -46,7 +47,7 @@ export default defineEventHandler(async (event) => {
     result = await createOrUpdateSinkLink(linkDomain.domain, sinkToken, {
       url: trackingLink,
       slug: existingSlug,
-      cloaking: true,
+      cloaking,
       comment: `vibemailer campaign #${campaign.id}: ${campaign.name}`,
       tags: ['vibemailer']
     })
@@ -59,7 +60,8 @@ export default defineEventHandler(async (event) => {
     offerId,
     linkDomainId,
     offerLinkSlug: result.slug,
-    offerLinkUrl: result.shortLink
+    offerLinkUrl: result.shortLink,
+    offerLinkCloaking: cloaking
   }
 
   await prisma.campaign.update({ where: { id }, data: { settings: mergedSettings } })
