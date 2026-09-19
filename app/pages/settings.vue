@@ -217,7 +217,7 @@ async function testSink() {
         </UFormField>
         <UFormField
           label="Worker script name"
-          hint='Used by "Link to Sink Shortener" on a domain\'s page to bind a Worker Custom Domain'
+          hint="Used by the Link to Sink Shortener button on a domain page to bind a Worker Custom Domain"
           class="max-w-md"
         >
           <UInput
