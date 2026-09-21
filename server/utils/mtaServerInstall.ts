@@ -1,0 +1,209 @@
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { NodeSSH } from 'node-ssh'
+import { decryptSecret } from './crypto'
+import { registerInstall, unregisterInstall, isInstalling, getInstallController, type InstallController } from './activeInstalls'
+
+// Bundled PMTA rpms + config templates, extracted from the original
+// iResponse tool's gm.zip (server/assets/pmta) — see that project's
+// gm/assets/pmta/ for the source of truth these were copied from. The
+// PMTA license file itself is NOT bundled (the original one was a
+// pirated/cracked key) — a real license is pasted into AppSetting.pmtaLicense
+// via the Settings page instead, and uploaded per-install if present.
+const ASSETS_DIR = join(process.cwd(), 'server/assets/pmta')
+
+type LogFn = (line: string) => Promise<void>
+
+/** Runs a remote command, logs its command line + output, and throws (with
+ * everything already logged) if it exits non-zero. */
+async function run(ssh: NodeSSH, command: string, log: LogFn) {
+  await log(`$ ${command}`)
+  const result = await ssh.execCommand(command)
+  if (result.stdout.trim()) await log(result.stdout.trim())
+  if (result.stderr.trim()) await log(result.stderr.trim())
+  if (result.code !== 0) {
+    throw new Error(`Command failed (exit ${result.code}): ${command}`)
+  }
+  return result
+}
+
+/** The bundled *.tpl/*.conf files use PMTA-style `$p_xxx` placeholders
+ * (matching the original iResponse tool's convention) — swapped out here
+ * for this server's actual values before upload. */
+function renderTemplate(content: string, vars: Record<string, string>): string {
+  let out = content
+  for (const [key, value] of Object.entries(vars)) {
+    out = out.split(`$p_${key}`).join(value)
+  }
+  return out
+}
+
+function sanitizeVmtaName(name: string): string {
+  const cleaned = name.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
+  return cleaned || 'vmta'
+}
+
+/**
+ * Kicks off (without awaiting the whole thing) a PMTA install on the given
+ * MtaServer over SSH. Mirrors campaignEngine.startCampaign's fire-and-forget
+ * shape: this function validates + flips status synchronously (so the API
+ * route can await just that much and return quickly), then lets the actual
+ * SSH work continue in the background, checkpointing progress into
+ * MtaServer.installLog/status as it goes.
+ */
+export async function startMtaServerInstall(serverId: number) {
+  const server = await prisma.mtaServer.findUnique({ where: { id: serverId } })
+  if (!server) throw new Error('Server not found')
+  if (isInstalling(serverId)) throw new Error('An install is already in progress for this server')
+
+  await prisma.mtaServer.update({
+    where: { id: serverId },
+    data: { status: 'installing', installLog: '', installedAt: null }
+  })
+
+  const controller = registerInstall(serverId)
+  void runInstall(serverId, controller)
+}
+
+export function cancelMtaServerInstall(serverId: number) {
+  const controller = getInstallController(serverId)
+  if (controller) controller.cancelRequested = true
+}
+
+async function runInstall(serverId: number, controller: InstallController) {
+  let logBuffer = ''
+  const appendLog: LogFn = async (line) => {
+    logBuffer += (logBuffer ? '\n' : '') + line
+    await prisma.mtaServer.update({ where: { id: serverId }, data: { installLog: logBuffer } }).catch(() => {})
+  }
+
+  const checkCancelled = () => {
+    if (controller.cancelRequested) throw new Error('Install cancelled')
+  }
+
+  const ssh = new NodeSSH()
+  let tmpDir: string | undefined
+
+  try {
+    const server = await prisma.mtaServer.findUniqueOrThrow({ where: { id: serverId } })
+    const password = decryptSecret(server.sshPassword)
+
+    await appendLog(`Connecting to ${server.host}:${server.sshPort} as ${server.sshUser}...`)
+    await ssh.connect({
+      host: server.host,
+      port: server.sshPort,
+      username: server.sshUser,
+      password,
+      readyTimeout: 20000
+    })
+    await appendLog('Connected.')
+
+    // 1. Detect architecture, pick the matching rpm bundled in this repo.
+    checkCancelled()
+    const archResult = await run(ssh, 'uname -m', appendLog)
+    const arch = archResult.stdout.trim()
+    const rpmFile = arch === 'x86_64' ? 'pmta64.rpm' : 'pmta32.rpm'
+    await appendLog(`Detected architecture "${arch}" -> using ${rpmFile}`)
+
+    // 2. Minimal dependencies PMTA/the install itself needs.
+    checkCancelled()
+    await run(ssh, 'yum install -y wget cronie', appendLog)
+
+    // 3. Upload + install the PMTA rpm.
+    checkCancelled()
+    await appendLog(`Uploading ${rpmFile}...`)
+    await ssh.putFile(join(ASSETS_DIR, 'rpms', rpmFile), '/tmp/pmta.rpm')
+    await run(ssh, 'rpm -Uvh /tmp/pmta.rpm', appendLog)
+
+    // 4. Lay out PMTA's config directories, then render + upload the
+    // bundled config templates into them.
+    checkCancelled()
+    await run(
+      ssh,
+      'mkdir -p /etc/pmta/parameters /etc/pmta/vmtas /etc/pmta/bounces/archived /etc/pmta/delivered/archived /etc/pmta/deffered',
+      appendLog
+    )
+
+    tmpDir = await mkdtemp(join(tmpdir(), 'pmta-install-'))
+
+    await appendLog('Uploading base config (/etc/pmta/config)...')
+    await ssh.putFile(join(ASSETS_DIR, 'configs', 'config'), '/etc/pmta/config')
+
+    const paramsDir = join(ASSETS_DIR, 'configs', 'parameters')
+    const paramFiles = await readdir(paramsDir)
+    for (const file of paramFiles) {
+      checkCancelled()
+      let content = await readFile(join(paramsDir, file), 'utf8')
+      if (file === 'pmta_http.conf') {
+        content = renderTemplate(content, {
+          http_port: String(server.pmtaHttpPort),
+          // The bundled default only opens the monitor to 127.0.0.1/::1 plus
+          // an "$p_host" line for one extra allowed source — point that at
+          // "0/0" so the monitor is reachable from wherever the app runs,
+          // since we're accessing it directly (no reverse proxy) per an
+          // iframe pointed straight at http://host:pmtaHttpPort.
+          host: 'http-access 0/0 monitor'
+        })
+      }
+      const localPath = join(tmpDir, file)
+      await writeFile(localPath, content, 'utf8')
+      await ssh.putFile(localPath, `/etc/pmta/parameters/${file}`)
+      await appendLog(`Uploaded /etc/pmta/parameters/${file}`)
+    }
+
+    // 5. Render this server's own <virtual-mta> block and upload it.
+    checkCancelled()
+    const vmtaTpl = await readFile(join(ASSETS_DIR, 'configs', 'vmta.tpl'), 'utf8')
+    const vmtaName = sanitizeVmtaName(server.name)
+    const vmtaContent = renderTemplate(vmtaTpl, {
+      vmta: vmtaName,
+      ip: server.host,
+      domain: server.host,
+      dkim: ''
+    })
+    const vmtaLocalPath = join(tmpDir, `${vmtaName}.conf`)
+    await writeFile(vmtaLocalPath, vmtaContent, 'utf8')
+    await ssh.putFile(vmtaLocalPath, `/etc/pmta/vmtas/${vmtaName}.conf`)
+    await appendLog(`Uploaded /etc/pmta/vmtas/${vmtaName}.conf`)
+
+    // 6. Upload the account's real PMTA license, if one has been entered in
+    // Settings. Without it PMTA runs in its own unlicensed/trial mode.
+    checkCancelled()
+    const appSetting = await prisma.appSetting.findUnique({ where: { id: 1 } })
+    if (appSetting?.pmtaLicense?.trim()) {
+      const licenseLocalPath = join(tmpDir, 'license')
+      await writeFile(licenseLocalPath, appSetting.pmtaLicense, 'utf8')
+      await ssh.putFile(licenseLocalPath, '/etc/pmta/license')
+      await appendLog('Uploaded PMTA license.')
+    } else {
+      await appendLog('No PMTA license configured in Settings — skipping (PMTA will run unlicensed).')
+    }
+
+    // 7. Start the services.
+    checkCancelled()
+    await run(ssh, 'systemctl enable pmta pmtahttp', appendLog)
+    await run(ssh, 'systemctl restart pmta pmtahttp', appendLog)
+
+    // 8. Verify.
+    checkCancelled()
+    const status = await ssh.execCommand('systemctl is-active pmta')
+    if (status.stdout.trim() !== 'active') {
+      throw new Error(`pmta service did not become active (status: ${status.stdout.trim() || status.stderr.trim()})`)
+    }
+    await appendLog('pmta service is active.')
+
+    await appendLog('Install complete.')
+    await prisma.mtaServer.update({
+      where: { id: serverId },
+      data: { status: 'installed', installedAt: new Date() }
+    })
+  } catch (err: any) {
+    await appendLog(`ERROR: ${err?.message || String(err)}`)
+    await prisma.mtaServer.update({ where: { id: serverId }, data: { status: 'failed' } }).catch(() => {})
+  } finally {
+    ssh.dispose()
+    if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    unregisterInstall(serverId)
+  }
+}

@@ -313,6 +313,42 @@ model DomainDnsRecord {
   @@map("domain_dns_records")
 }
 
+// A VPS you own that PowerMTA (PMTA) gets remotely installed onto over SSH.
+// The install is driven by server/utils/mtaServerInstall.ts, which SSHes in,
+// uploads the bundled rpm + config templates from server/assets/pmta, and
+// starts the pmta/pmtahttp services. installLog accumulates the full
+// transcript of that process (appended to live during install) so the
+// detail page can poll and show progress, mirroring how CampaignLog/polling
+// works for campaigns.
+model MtaServer {
+  id   Int    @id @default(autoincrement())
+  name String
+
+  host        String
+  sshPort     Int    @default(22)
+  sshUser     String @default("root")
+  // AES-encrypted at rest — see server/utils/crypto.ts. Never returned to
+  // the client after being set (write-only from the API's perspective).
+  sshPassword String
+
+  // PMTA's built-in web monitor (pmtahttp), reachable directly at
+  // http://<host>:<pmtaHttpPort> once installed — embedded via iframe.
+  pmtaHttpPort Int @default(8080)
+
+  // pending: created, not yet installed
+  // installing: install in progress (see activeInstalls.ts)
+  // installed: pmta + pmtahttp are active
+  // failed: last install attempt errored — installLog has the reason
+  status       String    @default("pending")
+  installLog   String    @default("") @db.Text
+  installedAt  DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("mta_servers")
+}
+
 // Singleton row (id is always 1) holding app-wide third-party API credentials
 // for the Domains feature. Plaintext, consistent with how SMTP credential
 // passwords are already stored elsewhere in this app.
@@ -340,6 +376,13 @@ model AppSetting {
   // "Link to Sink Shortener" flow on a Domain's page. Defaults to "sink",
   // matching the Sink project's own wrangler.jsonc `name`/package.json name.
   sinkWorkerScriptName String? @default("sink")
+
+  // Your own PowerMTA license file contents (the `license` file PMTA reads
+  // from /etc/pmta/license), pasted here once and reused for every MTA
+  // server install — PMTA licenses are typically a single account-wide key,
+  // not per-server. Left empty, the install step is skipped and PMTA runs
+  // unlicensed/trial until one is provided.
+  pmtaLicense String? @db.Text
 
   updatedAt DateTime @updatedAt
 

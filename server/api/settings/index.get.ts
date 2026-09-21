@@ -11,6 +11,7 @@ export default defineEventHandler(async () => {
     maxbountyEmail: settings?.maxbountyEmail || '',
     maxbountyPassword: settings?.maxbountyPassword || '',
     sinkApiToken: settings?.sinkApiToken || '',
-    sinkWorkerScriptName: settings?.sinkWorkerScriptName || 'sink'
+    sinkWorkerScriptName: settings?.sinkWorkerScriptName || 'sink',
+    pmtaLicense: settings?.pmtaLicense || ''
   }
 })

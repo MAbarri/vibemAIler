@@ -10,6 +10,7 @@ interface SettingsData {
   maxbountyPassword: string
   sinkApiToken: string
   sinkWorkerScriptName: string
+  pmtaLicense: string
 }
 
 const { data } = await useFetch<SettingsData>('/api/settings')
@@ -25,7 +26,8 @@ const form = reactive<SettingsData>({
   maxbountyEmail: '',
   maxbountyPassword: '',
   sinkApiToken: '',
-  sinkWorkerScriptName: 'sink'
+  sinkWorkerScriptName: 'sink',
+  pmtaLicense: ''
 })
 
 watch(data, (d) => {
@@ -236,6 +238,30 @@ async function testSink() {
         >
           Test connection
         </UButton>
+      </div>
+    </UCard>
+
+    <UCard>
+      <template #header>
+        <span class="font-medium">PowerMTA License</span>
+      </template>
+      <div class="flex flex-col gap-4">
+        <p class="text-sm text-muted">
+          Pasted into <code>/etc/pmta/license</code> on every MTA server this app installs
+          PowerMTA onto (see the <NuxtLink
+            to="/mta-servers"
+            class="text-primary hover:underline"
+          >MTA Servers</NuxtLink> page). This should be your own PowerMTA license file
+          contents from Port25/SparkPost — leaving it blank installs/runs PMTA unlicensed.
+        </p>
+        <UFormField label="License file contents">
+          <UTextarea
+            v-model="form.pmtaLicense"
+            class="w-full font-mono"
+            :rows="6"
+            placeholder="product: PowerMTA&#10;version: ...&#10;licensee: ...&#10;serial: ...&#10;..."
+          />
+        </UFormField>
       </div>
     </UCard>
 

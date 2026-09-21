@@ -10,6 +10,7 @@ export default defineEventHandler(async (event) => {
     maxbountyPassword?: string
     sinkApiToken?: string
     sinkWorkerScriptName?: string
+    pmtaLicense?: string
   }>(event)
 
   const data = {
@@ -22,7 +23,8 @@ export default defineEventHandler(async (event) => {
     maxbountyEmail: (body.maxbountyEmail ?? '').trim(),
     maxbountyPassword: (body.maxbountyPassword ?? '').trim(),
     sinkApiToken: (body.sinkApiToken ?? '').trim(),
-    sinkWorkerScriptName: (body.sinkWorkerScriptName ?? '').trim() || 'sink'
+    sinkWorkerScriptName: (body.sinkWorkerScriptName ?? '').trim() || 'sink',
+    pmtaLicense: body.pmtaLicense ?? ''
   }
 
   await prisma.appSetting.upsert({

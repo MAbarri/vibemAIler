@@ -18,6 +18,7 @@
     "@prisma/client": "7.10.0",
     "fast-xml-parser": "^5.11.1",
     "node-html-parser": "^9.0.4",
+    "node-ssh": "^13.2.1",
     "nodemailer": "^10.0.10",
     "nuxt": "^4.5.2",
     "nuxt-auth-utils": "^0.5.30",
@@ -43,7 +44,9 @@
       "prisma",
       "esbuild",
       "unrs-resolver",
-      "vue-demi"
+      "vue-demi",
+      "cpu-features",
+      "ssh2"
     ]
   }
 }
