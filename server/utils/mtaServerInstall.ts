@@ -199,11 +199,15 @@ async function runInstall(serverId: number, controller: InstallController) {
     checkCancelled()
     await run(ssh, `${pkgManager} install -y wget cronie perl perl-Getopt-Long perl-Storable perl-Time-Local`, appendLog)
 
-    // 3. Upload + install the PMTA rpm.
+    // 3. Upload + install the PMTA rpm. --replacepkgs makes this safe to
+    // re-run (e.g. retrying a failed install after PMTA already got
+    // installed successfully on a previous attempt) — plain `rpm -Uvh`
+    // refuses with "package ... is already installed" otherwise, since
+    // it's not actually a version upgrade.
     checkCancelled()
     await appendLog(`Uploading ${rpmFile}...`)
     await ssh.putFile(join(ASSETS_DIR, 'rpms', rpmFile), '/tmp/pmta.rpm')
-    await run(ssh, 'rpm -Uvh /tmp/pmta.rpm', appendLog)
+    await run(ssh, 'rpm -Uvh --replacepkgs /tmp/pmta.rpm', appendLog)
 
     // 4. Lay out PMTA's config + spool directories, then render + upload
     // the bundled config templates into them. PMTA drops root privileges

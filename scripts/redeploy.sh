@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 #
-# Redeploys the vibemAIler app after code changes: pulls the latest
-# code, reinstalls deps, applies any new Prisma migrations, rebuilds, and
-# restarts the systemd service.
+# Redeploys the vibemAIler app after code changes: reinstalls deps, applies
+# any new Prisma migrations, rebuilds, and restarts the systemd service.
 #
 # Run as root (or via sudo), from inside the repo, after ./scripts/setup.sh
 # has already been run once:
@@ -32,15 +31,10 @@ SERVICE_NAME="vibemailer"
 [[ -f "$APP_DIR/.env" ]] || die "No .env found at $APP_DIR/.env — run ./scripts/setup.sh first."
 id "$APP_USER" >/dev/null 2>&1 || die "System user '$APP_USER' doesn't exist — run ./scripts/setup.sh first."
 
-log "Pulling latest code, installing deps, applying migrations, and rebuilding as $APP_USER..."
+log "Installing deps, applying migrations, and rebuilding as $APP_USER..."
 sudo -u "$APP_USER" -H bash -c "
   set -euo pipefail
   cd '$APP_DIR'
-  if [[ -d .git ]]; then
-    git pull --ff-only
-  else
-    echo 'Not a git working directory — skipping git pull, rebuilding whatever is on disk.'
-  fi
   pnpm install --frozen-lockfile
   pnpm exec prisma generate
   pnpm exec prisma migrate deploy
