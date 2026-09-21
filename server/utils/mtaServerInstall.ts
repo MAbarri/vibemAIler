@@ -205,12 +205,27 @@ async function runInstall(serverId: number, controller: InstallController) {
     await ssh.putFile(join(ASSETS_DIR, 'rpms', rpmFile), '/tmp/pmta.rpm')
     await run(ssh, 'rpm -Uvh /tmp/pmta.rpm', appendLog)
 
-    // 4. Lay out PMTA's config directories, then render + upload the
-    // bundled config templates into them.
+    // 4. Lay out PMTA's config + spool directories, then render + upload
+    // the bundled config templates into them. PMTA drops root privileges
+    // at startup (runs as the unprivileged `pmta` system user its own rpm
+    // creates, per "run-as-root no" in pmta_http.conf) — so every
+    // directory it needs to *write* into (accounting output, and the
+    // mail-pickup spool referenced by pmta_mail_access.conf) has to be
+    // owned by that user, not just exist. The rpm already sets this up
+    // correctly for its own /var/spool/pmta, but everything we create
+    // ourselves defaults to root:root and needs fixing up explicitly.
     checkCancelled()
     await run(
       ssh,
-      'mkdir -p /etc/pmta/parameters /etc/pmta/vmtas /etc/pmta/bounces/archived /etc/pmta/delivered/archived /etc/pmta/deffered',
+      'mkdir -p /etc/pmta/parameters /etc/pmta/vmtas /etc/pmta/bounces/archived '
+      + '/etc/pmta/delivered/archived /etc/pmta/deffered /var/spool/pmta/pickup /var/spool/pmta/bad',
+      appendLog
+    )
+    await run(
+      ssh,
+      'id -u pmta >/dev/null 2>&1 && chown -R pmta:pmta /etc/pmta/bounces /etc/pmta/delivered '
+      + '/etc/pmta/deffered /var/spool/pmta/pickup /var/spool/pmta/bad '
+      + '|| echo "pmta system user not found — leaving ownership as-is"',
       appendLog
     )
 
@@ -272,7 +287,19 @@ async function runInstall(serverId: number, controller: InstallController) {
     // 7. Start the services.
     checkCancelled()
     await run(ssh, 'systemctl enable pmta pmtahttp', appendLog)
-    await run(ssh, 'systemctl restart pmta pmtahttp', appendLog)
+    try {
+      await run(ssh, 'systemctl restart pmta pmtahttp', appendLog)
+    } catch (err) {
+      // Capture the actual failure reason up front (journalctl/status)
+      // instead of just "exit code 1" — PMTA's own startup error (e.g. a
+      // missing directory, bad config directive) is what's actually useful
+      // here, and otherwise means another manual SSH round-trip to see it.
+      const diagnostics = await ssh.execCommand(
+        'journalctl -u pmta -u pmtahttp -n 40 --no-pager; echo ---; systemctl status pmta.service pmtahttp.service --no-pager -l'
+      )
+      await appendLog(diagnostics.stdout.trim() || diagnostics.stderr.trim())
+      throw err
+    }
 
     // 8. Verify.
     checkCancelled()
