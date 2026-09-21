@@ -136,9 +136,43 @@ watch(() => server.value?.status, (status) => {
   else stopPolling()
 }, { immediate: true })
 
-onUnmounted(() => stopPolling())
+onUnmounted(() => {
+  stopPolling()
+  stopMonitorAutoReload()
+})
 
-const pmtaUrl = computed(() => server.value ? `http://${server.value.host}:${server.value.pmtaHttpPort}` : '')
+const pmtaBaseUrl = computed(() => server.value ? `/api/mta-servers/${server.value.id}/proxy/` : '')
+
+// The iframe's actual src includes a cache-busting timestamp so we can
+// force a real reload on an interval — relying on re-assigning the exact
+// same src string doesn't reliably reload an <iframe> across browsers, and
+// we can't be sure PMTA's own monitor page refreshes itself (it may, via
+// an old-school <meta http-equiv="refresh">, but there's no way to confirm
+// that from here, and if any of its status data is instead pulled in via
+// JS to a root-relative path we can't rewrite, it wouldn't update without
+// a real outer reload anyway).
+const monitorReloadKey = ref(0)
+const pmtaUrl = computed(() => pmtaBaseUrl.value ? `${pmtaBaseUrl.value}?_=${monitorReloadKey.value}` : '')
+
+let monitorReloadTimer: ReturnType<typeof setInterval> | undefined
+function startMonitorAutoReload() {
+  if (monitorReloadTimer) return
+  monitorReloadTimer = setInterval(() => {
+    monitorReloadKey.value++
+  }, 5000)
+}
+function stopMonitorAutoReload() {
+  if (monitorReloadTimer) {
+    clearInterval(monitorReloadTimer)
+    monitorReloadTimer = undefined
+  }
+}
+
+watch(() => server.value?.status, (status) => {
+  if (status === 'installed') startMonitorAutoReload()
+  else stopMonitorAutoReload()
+}, { immediate: true })
+
 </script>
 
 <template>
@@ -296,18 +330,30 @@ const pmtaUrl = computed(() => server.value ? `http://${server.value.host}:${ser
       <template #header>
         <div class="flex items-center justify-between">
           <span class="font-medium">PMTA Monitor</span>
-          <a
-            :href="pmtaUrl"
-            target="_blank"
-            class="text-xs text-primary hover:underline"
-          >
-            Open in new tab
-          </a>
+          <div class="flex items-center gap-3">
+            <UButton
+              icon="i-lucide-refresh-cw"
+              variant="ghost"
+              color="neutral"
+              size="xs"
+              @click="monitorReloadKey++"
+            >
+              Refresh now
+            </UButton>
+            <a
+              :href="pmtaBaseUrl"
+              target="_blank"
+              class="text-xs text-primary hover:underline"
+            >
+              Open in new tab
+            </a>
+          </div>
         </div>
       </template>
       <p class="text-xs text-muted mb-2">
-        Served directly from the VPS over plain HTTP — if this app itself is served over HTTPS,
-        your browser may block the iframe below (mixed content). Use "Open in new tab" in that case.
+        Proxied through this app (so the browser only ever talks to this app's own HTTPS origin —
+        PMTA's monitor itself has no TLS support and would otherwise be blocked as mixed content).
+        Auto-refreshes every 5s.
       </p>
       <iframe
         :src="pmtaUrl"
