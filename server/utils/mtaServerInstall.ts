@@ -189,9 +189,15 @@ async function runInstall(serverId: number, controller: InstallController) {
     checkCancelled()
     await repairDeadCentosRepos(ssh, pkgManager, appendLog)
 
-    // 2. Minimal dependencies PMTA/the install itself needs.
+    // 2. Minimal dependencies PMTA/the install itself needs. `perl` (with
+    // its core modules — Cwd, File::Temp, POSIX, strict, vars — all bundled
+    // with perl-libs) is required by the PMTA rpm's own post-install
+    // scripts. On EL8-family systems specifically, Perl was modularized and
+    // Getopt::Long/Storable/Time::Local got split into separate sub-packages
+    // that plain `perl` no longer pulls in automatically (unlike EL7/EL9),
+    // so they're listed explicitly here too.
     checkCancelled()
-    await run(ssh, `${pkgManager} install -y wget cronie`, appendLog)
+    await run(ssh, `${pkgManager} install -y wget cronie perl perl-Getopt-Long perl-Storable perl-Time-Local`, appendLog)
 
     // 3. Upload + install the PMTA rpm.
     checkCancelled()
