@@ -44,38 +44,35 @@ function sanitizeVmtaName(name: string): string {
   return cleaned || 'vmta'
 }
 
-/** Signature of the well-known "EOL CentOS repos still point at the
- * decommissioned mirrorlist.centos.org" failure. */
-const DEAD_MIRRORLIST_RE = /mirrorlist\.centos\.org|Could not resolve host/i
-
 /**
- * Detects and self-heals dead CentOS/CentOS Stream repo files that still
- * point at mirrorlist.centos.org (shut down once each release went EOL —
- * CentOS Linux 7/8 in 2024/2021, CentOS Stream 8 in May 2024). The fix is
- * the standard community one: disable the dead `mirrorlist=` line and
- * re-point the repo's existing (commented-out) `baseurl=` at the
- * community vault archive instead of mirror.centos.org, for every
- * CentOS-*.repo file. No-ops (and logs nothing) if the repos are fine.
+ * Self-heals CentOS/CentOS Stream repo files that still point at
+ * mirrorlist.centos.org (shut down once each release went EOL — CentOS
+ * Linux 7/8 in 2024/2021, CentOS Stream 8 in May 2024). No-ops on
+ * non-CentOS RHEL-family systems (Rocky/Alma ship their own repo files,
+ * not CentOS-*.repo, and have working mirrors already).
  *
- * This is a best-effort archive, not an official CentOS service — if
- * vault.centos.org is ever taken down too, or never mirrored a given
- * release, this will still fail, just with a clearer error at that point.
+ * Deliberately unconditional rather than "detect then fix": `dnf/yum
+ * repolist` can exit 0 and only warn even when a repo's metadata fails to
+ * sync (it just skips that repo), so probing for "is it broken" first is
+ * unreliable — the real failure only surfaces later, deep inside
+ * `install`. The sed fix is idempotent (no-ops harmlessly if repos are
+ * already pointed at vault.centos.org or a real mirror), so it's simpler
+ * and more robust to just always apply it, then verify with `makecache`
+ * (which, unlike repolist, does fail hard if any enabled repo is broken).
+ *
+ * This is a best-effort community archive, not an official CentOS
+ * service — if vault.centos.org is ever taken down too, or never mirrored
+ * a given release, this will still fail, just with a clearer error.
  */
 async function repairDeadCentosRepos(ssh: NodeSSH, pkgManager: 'yum' | 'dnf', log: LogFn) {
-  const probe = await ssh.execCommand(`${pkgManager} repolist`)
-  const probeOutput = `${probe.stdout}\n${probe.stderr}`
-  if (probe.code === 0 && !DEAD_MIRRORLIST_RE.test(probeOutput)) {
-    return // repos are fine, nothing to do
-  }
-  if (!DEAD_MIRRORLIST_RE.test(probeOutput)) {
-    // Repos failed for some other reason — let the real install command
-    // surface that error normally instead of masking it here.
-    return
+  const hasCentosRepos = await ssh.execCommand('ls /etc/yum.repos.d/CentOS-*.repo 2>/dev/null')
+  if (!hasCentosRepos.stdout.trim()) {
+    return // not CentOS (e.g. Rocky/Alma) — nothing for this fix to do
   }
 
   await log(
-    'Repos are pointing at decommissioned mirrorlist.centos.org (this OS release is EOL) — '
-    + 'patching /etc/yum.repos.d/CentOS-*.repo to use the vault.centos.org archive instead. '
+    'Pointing /etc/yum.repos.d/CentOS-*.repo at vault.centos.org instead of the decommissioned '
+    + 'mirrorlist.centos.org (CentOS Linux/Stream repos go dark once a release hits EOL). '
     + 'Note: this is a best-effort community archive, not an official CentOS service.'
   )
 
@@ -83,16 +80,17 @@ async function repairDeadCentosRepos(ssh: NodeSSH, pkgManager: 'yum' | 'dnf', lo
   await run(ssh, "sed -i 's|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|' /etc/yum.repos.d/CentOS-*.repo", log)
   await run(ssh, `${pkgManager} clean all`, log)
 
-  const recheck = await ssh.execCommand(`${pkgManager} repolist`)
-  const recheckOutput = `${recheck.stdout}\n${recheck.stderr}`
-  if (recheck.code !== 0 || DEAD_MIRRORLIST_RE.test(recheckOutput)) {
+  const check = await ssh.execCommand(`${pkgManager} makecache`)
+  if (check.code !== 0) {
+    await log(check.stdout.trim())
+    await log(check.stderr.trim())
     throw new Error(
       'Repos are still unreachable after repointing to vault.centos.org — this release may not be '
       + 'archived there (or the archive is down). Reinstall the VPS with an actively maintained OS '
       + '(Rocky Linux, AlmaLinux, or CentOS Stream 9) instead.'
     )
   }
-  await log('Repos fixed — repolist succeeded via vault.centos.org.')
+  await log('Repo metadata refreshed successfully via vault.centos.org.')
 }
 
 /**
