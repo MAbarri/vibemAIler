@@ -44,6 +44,57 @@ function sanitizeVmtaName(name: string): string {
   return cleaned || 'vmta'
 }
 
+/** Signature of the well-known "EOL CentOS repos still point at the
+ * decommissioned mirrorlist.centos.org" failure. */
+const DEAD_MIRRORLIST_RE = /mirrorlist\.centos\.org|Could not resolve host/i
+
+/**
+ * Detects and self-heals dead CentOS/CentOS Stream repo files that still
+ * point at mirrorlist.centos.org (shut down once each release went EOL —
+ * CentOS Linux 7/8 in 2024/2021, CentOS Stream 8 in May 2024). The fix is
+ * the standard community one: disable the dead `mirrorlist=` line and
+ * re-point the repo's existing (commented-out) `baseurl=` at the
+ * community vault archive instead of mirror.centos.org, for every
+ * CentOS-*.repo file. No-ops (and logs nothing) if the repos are fine.
+ *
+ * This is a best-effort archive, not an official CentOS service — if
+ * vault.centos.org is ever taken down too, or never mirrored a given
+ * release, this will still fail, just with a clearer error at that point.
+ */
+async function repairDeadCentosRepos(ssh: NodeSSH, pkgManager: 'yum' | 'dnf', log: LogFn) {
+  const probe = await ssh.execCommand(`${pkgManager} repolist`)
+  const probeOutput = `${probe.stdout}\n${probe.stderr}`
+  if (probe.code === 0 && !DEAD_MIRRORLIST_RE.test(probeOutput)) {
+    return // repos are fine, nothing to do
+  }
+  if (!DEAD_MIRRORLIST_RE.test(probeOutput)) {
+    // Repos failed for some other reason — let the real install command
+    // surface that error normally instead of masking it here.
+    return
+  }
+
+  await log(
+    'Repos are pointing at decommissioned mirrorlist.centos.org (this OS release is EOL) — '
+    + 'patching /etc/yum.repos.d/CentOS-*.repo to use the vault.centos.org archive instead. '
+    + 'Note: this is a best-effort community archive, not an official CentOS service.'
+  )
+
+  await run(ssh, "sed -i 's/^mirrorlist=/#mirrorlist=/' /etc/yum.repos.d/CentOS-*.repo", log)
+  await run(ssh, "sed -i 's|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|' /etc/yum.repos.d/CentOS-*.repo", log)
+  await run(ssh, `${pkgManager} clean all`, log)
+
+  const recheck = await ssh.execCommand(`${pkgManager} repolist`)
+  const recheckOutput = `${recheck.stdout}\n${recheck.stderr}`
+  if (recheck.code !== 0 || DEAD_MIRRORLIST_RE.test(recheckOutput)) {
+    throw new Error(
+      'Repos are still unreachable after repointing to vault.centos.org — this release may not be '
+      + 'archived there (or the archive is down). Reinstall the VPS with an actively maintained OS '
+      + '(Rocky Linux, AlmaLinux, or CentOS Stream 9) instead.'
+    )
+  }
+  await log('Repos fixed — repolist succeeded via vault.centos.org.')
+}
+
 /**
  * Kicks off (without awaiting the whole thing) a PMTA install on the given
  * MtaServer over SSH. Mirrors campaignEngine.startCampaign's fire-and-forget
@@ -106,9 +157,43 @@ async function runInstall(serverId: number, controller: InstallController) {
     const rpmFile = arch === 'x86_64' ? 'pmta64.rpm' : 'pmta32.rpm'
     await appendLog(`Detected architecture "${arch}" -> using ${rpmFile}`)
 
+    // 1b. The bundled installer only ships .rpm packages, so this only
+    // works on RHEL/CentOS/Rocky/Alma-family VPSes (yum or, on newer
+    // releases, dnf) — same restriction the original iResponse tool had
+    // (it only ever targeted CentOS 7). Detect this up front with a clear
+    // error instead of blindly running `yum` and failing on "command not
+    // found" partway through.
+    checkCancelled()
+    const pkgManagerResult = await ssh.execCommand('command -v dnf || command -v yum || true')
+    const pkgManagerPath = pkgManagerResult.stdout.trim()
+    const pkgManager = pkgManagerPath.includes('dnf') ? 'dnf' : (pkgManagerPath ? 'yum' : null)
+    if (!pkgManager) {
+      const aptCheck = await ssh.execCommand('command -v apt-get || true')
+      if (aptCheck.stdout.trim()) {
+        throw new Error(
+          'This VPS is Debian/Ubuntu-based (apt), but the bundled PMTA installer only supports '
+          + 'RHEL/CentOS/Rocky/Alma-family systems (yum/dnf + .rpm packages). Provision a CentOS-family '
+          + 'VPS instead — support for Debian/Ubuntu would need separate .deb packages, which aren\'t bundled.'
+        )
+      }
+      throw new Error('Could not detect a supported package manager (yum/dnf) on this VPS.')
+    }
+    await appendLog(`Detected package manager: ${pkgManager}`)
+
+    // 1c. EOL RHEL-family releases (CentOS Linux 7/8, CentOS Stream 8, ...)
+    // have their repos pointed at mirrorlist.centos.org, which was
+    // decommissioned once those releases went EOL — `yum`/`dnf install`
+    // then fails with a DNS resolution error before it even gets to
+    // downloading anything. Probe for that up front and self-heal by
+    // repointing the repo files at the community vault.centos.org archive
+    // (the standard fix for this), instead of failing deep inside the
+    // first real install command with a confusing curl error.
+    checkCancelled()
+    await repairDeadCentosRepos(ssh, pkgManager, appendLog)
+
     // 2. Minimal dependencies PMTA/the install itself needs.
     checkCancelled()
-    await run(ssh, 'yum install -y wget cronie', appendLog)
+    await run(ssh, `${pkgManager} install -y wget cronie`, appendLog)
 
     // 3. Upload + install the PMTA rpm.
     checkCancelled()
