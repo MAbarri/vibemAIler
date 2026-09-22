@@ -168,12 +168,26 @@ function resolveRelayCreds(vmta: VmtaRow): { host: string, port: number, usernam
  * vmta.tpl, just rendered per-row instead of once per server.
  *
  * type = 'relay': PMTA instead forwards through an upstream authenticated
- * SMTP host — same shape as the bundled (previously unused) smtp-vmta.tpl,
- * except smtp-source-ip is only included when a sourceIp was actually
- * provided (most single-IP VPSes don't need one — PMTA falls back to the
- * box's default outbound route). Credentials come from resolveRelayCreds
- * above (either a linked SenderCredential, or standalone fields). */
-function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, username: string, password: string }): string {
+ * SMTP host — except it never talks TLS to that host directly. This PMTA
+ * build (v4.0r8, 2012) is statically linked against OpenSSL 1.0.0i, which
+ * physically has no TLSv1.1/1.2 support at all (confirmed: the binary only
+ * exports SSLv23_method/TLSv1_method, nothing newer) — modern mail servers
+ * (Seznam, Gmail, ...) reject its handshake outright ("tlsv1 alert
+ * protocol version"), and no PMTA config directive can fix that since the
+ * capability simply isn't compiled in.
+ *
+ * The fix: route through a local stunnel instance instead (see
+ * renderStunnelConfig/applyStunnelConfig below) — stunnel uses the OS's own
+ * modern OpenSSL to do the real STARTTLS+TLS1.2+ handshake to the upstream,
+ * and presents a plain, unencrypted SMTP socket on 127.0.0.1 that PMTA
+ * talks to as if it were talking to the real server directly (confirmed
+ * working end-to-end, including AUTH, against smtp.seznam.cz). So here we
+ * route to that local port instead of the real host/port, and skip
+ * use-starttls entirely (PMTA doesn't need to attempt it — the local
+ * connection is never encrypted, stunnel handles that transparently on the
+ * other side). smtp-source-ip is only included when a sourceIp was
+ * actually provided (most single-IP VPSes don't need one). */
+function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, username: string, password: string, localPort: number }): string {
   if (vmta.type === 'relay' && creds) {
     const lines = [`<virtual-mta ${vmta.name}>`]
     if (vmta.sourceIp) lines.push(`    smtp-source-ip ${vmta.sourceIp}`)
@@ -182,15 +196,7 @@ function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, us
       '        use-unencrypted-plain-auth yes',
       `        auth-username ${creds.username}`,
       `        auth-password ${creds.password}`,
-      `        route ${creds.host}:${creds.port}`,
-      '        use-starttls yes',
-      '        require-starttls yes',
-      // Force a modern minimum TLS version for the STARTTLS handshake —
-      // without this, PMTA's default (an old auto-negotiating SSLv23
-      // client method) gets rejected outright ("tlsv1 alert protocol
-      // version") by mail servers (e.g. Seznam) that no longer accept
-      // legacy SSL/TLS negotiation attempts.
-      '        tls-protocols TLSv1.2',
+      `        route 127.0.0.1:${creds.localPort}`,
       '    </domain>',
       '</virtual-mta>'
     )
@@ -202,6 +208,24 @@ function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, us
     `    smtp-source-host ${vmta.sourceIp} ${vmta.heloDomain}`,
     '</virtual-mta>'
   ].join('\n')
+}
+
+/** Base local port for the stunnel relay tunnels (see above) — one per
+ * distinct (host, port) target used across this server's relay vmtas,
+ * assigned deterministically (sorted, sequential) each time
+ * applyVmtaConfigs runs so the vmta files and stunnel.conf generated in
+ * the same pass always agree, without needing to persist a mapping. */
+const STUNNEL_BASE_PORT = 20025
+
+function renderStunnelConfig(targets: { host: string, port: number, localPort: number }[]): string {
+  const lines = ['pid = /var/run/stunnel.pid', 'client = yes', 'protocol = smtp', '']
+  for (const t of targets) {
+    lines.push(`[relay-${sanitizeVmtaName(`${t.host}-${t.port}`)}]`)
+    lines.push(`accept = 127.0.0.1:${t.localPort}`)
+    lines.push(`connect = ${t.host}:${t.port}`)
+    lines.push('')
+  }
+  return lines.join('\n')
 }
 
 /** Parses MtaServer.trustedRelayIps ("one IP/CIDR per line", commas also
@@ -390,9 +414,12 @@ async function runInstall(serverId: number, controller: InstallController) {
     // scripts. On EL8-family systems specifically, Perl was modularized and
     // Getopt::Long/Storable/Time::Local got split into separate sub-packages
     // that plain `perl` no longer pulls in automatically (unlike EL7/EL9),
-    // so they're listed explicitly here too.
+    // so they're listed explicitly here too. `stunnel` is for relay VMTAs —
+    // see applyVmtaConfigs/renderVmtaBlock — installed upfront here so it's
+    // already present by the time any relay is configured (applyVmtaConfigs
+    // also installs it lazily on its own if it's somehow still missing).
     checkCancelled()
-    await run(ssh, `${pkgManager} install -y wget cronie perl perl-Getopt-Long perl-Storable perl-Time-Local`, appendLog)
+    await run(ssh, `${pkgManager} install -y wget cronie perl perl-Getopt-Long perl-Storable perl-Time-Local stunnel`, appendLog)
 
     // 3. Upload + install the PMTA rpm. --replacepkgs makes this safe to
     // re-run (e.g. retrying a failed install after PMTA already got
@@ -632,11 +659,52 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
 
     tmpDir = await mkdtemp(join(tmpdir(), 'pmta-vmtas-'))
 
-    // Render every ready vmta's config into the local scratch dir first —
-    // pure local/DB work, fast even at thousands of rows. Rows that aren't
-    // ready yet (missing IP/HELO/relay creds, or whose linked credential
-    // got banned/deleted since this was generated) are skipped with a
-    // logged reason rather than uploaded broken.
+    // First pass: resolve every relay vmta's creds so we know the full set
+    // of distinct upstream (host, port) targets that need a local stunnel
+    // tunnel — assigned deterministically (sorted, sequential) so this
+    // pass and the vmta-rendering pass below always agree, without having
+    // to persist a port mapping anywhere.
+    const relayResolved = new Map<string, { host: string, port: number, username: string, password: string }>()
+    for (const vmta of vmtas) {
+      if (vmta.type !== 'relay') continue
+      const creds = resolveRelayCreds(vmta)
+      if ('error' in creds) continue
+      relayResolved.set(vmta.name, creds)
+    }
+    const targetKey = (host: string, port: number) => `${host}:${port}`
+    const distinctTargets = [...new Set([...relayResolved.values()].map(c => targetKey(c.host, c.port)))].sort()
+    const localPortByTarget = new Map(distinctTargets.map((key, i) => [key, STUNNEL_BASE_PORT + i]))
+
+    if (distinctTargets.length > 0) {
+      // Route relay VMTAs through a local stunnel instead of talking TLS
+      // directly (see renderVmtaBlock's comment for why) — stunnel uses
+      // the OS's own modern OpenSSL, PMTA's bundled one physically can't
+      // do TLS 1.1/1.2 at all. Install is idempotent/cheap, safe to run on
+      // every apply (covers already-installed servers picking this up for
+      // the first time, not just fresh installs).
+      await ssh.execCommand('rpm -q stunnel >/dev/null 2>&1 || (yum install -y stunnel || dnf install -y stunnel)')
+
+      const stunnelTargets = distinctTargets.map((key) => {
+        const [host, portStr] = key.split(':')
+        return { host: host!, port: Number(portStr), localPort: localPortByTarget.get(key)! }
+      })
+      const stunnelConfPath = join(tmpDir, 'stunnel.conf')
+      await writeFile(stunnelConfPath, renderStunnelConfig(stunnelTargets), 'utf8')
+      await ssh.putFile(stunnelConfPath, '/etc/stunnel/stunnel.conf')
+
+      const stunnelRestart = await ssh.execCommand('systemctl enable --now stunnel && systemctl restart stunnel')
+      if (stunnelRestart.code !== 0) {
+        await log(`Warning: stunnel restart failed (exit ${stunnelRestart.code}): ${stunnelRestart.stderr.trim() || stunnelRestart.stdout.trim()}`)
+      } else {
+        await log(`stunnel configured with ${distinctTargets.length} relay target(s), restarted.`)
+      }
+    }
+
+    // Second pass: render every ready vmta's config into the local scratch
+    // dir — pure local/DB work, fast even at thousands of rows. Rows that
+    // aren't ready yet (missing IP/HELO/relay creds, or whose linked
+    // credential got banned/deleted since this was generated) are skipped
+    // with a logged reason rather than uploaded broken.
     const currentNames = new Set<string>()
     for (const vmta of vmtas) {
       if (vmta.type === 'direct') {
@@ -650,13 +718,15 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
         continue
       }
 
-      const creds = resolveRelayCreds(vmta)
-      if ('error' in creds) {
-        await log(`Skipping "${vmta.name}" — relay VMTA ${creds.error}.`)
+      const creds = relayResolved.get(vmta.name)
+      if (!creds) {
+        const reason = resolveRelayCreds(vmta)
+        await log(`Skipping "${vmta.name}" — relay VMTA ${'error' in reason ? reason.error : 'is not ready'}.`)
         result.skipped++
         continue
       }
-      await writeFile(join(tmpDir, `${vmta.name}.conf`), renderVmtaBlock(vmta, creds), 'utf8')
+      const localPort = localPortByTarget.get(targetKey(creds.host, creds.port))!
+      await writeFile(join(tmpDir, `${vmta.name}.conf`), renderVmtaBlock(vmta, { ...creds, localPort }), 'utf8')
       currentNames.add(vmta.name)
     }
 
