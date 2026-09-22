@@ -43,6 +43,10 @@ export interface CampaignSettings {
   // resolveCredentials), only the actual SMTP connection+auth changes.
   sendVia?: 'smtp' | 'mta'
   mtaServerId?: number | null
+  // Which of that server's named VMTAs (direct or relay identity) to send
+  // through — tagged onto each message via an X-Virtual-MTA header so PMTA
+  // routes it correctly (see resolveMtaVmtaName below).
+  mtaVmtaId?: number | null
 }
 
 interface EngineCredential {
@@ -62,6 +66,9 @@ interface EngineState {
   credentials: EngineCredential[]
   smtp: { host: string, port: number, secure: boolean, noAuth?: boolean }
   proxies: EngineProxy[]
+  // Set when sending via an MTA server — the name of the chosen VMTA,
+  // tagged onto each message as an X-Virtual-MTA header (see runOneBatch).
+  mtaVmtaName?: string
   credentialQuota: Record<string, number>
   rrPointer: number
   queueIndex: number
@@ -156,6 +163,19 @@ async function resolveSmtp(settings: CampaignSettings): Promise<{ host: string, 
   const senderList = await prisma.senderList.findUnique({ where: { id: settings.senderListId } })
   if (!senderList) throw new Error('Selected sender list no longer exists')
   return { host: senderList.smtpHost, port: senderList.smtpPort, secure: senderList.smtpSecure }
+}
+
+/** The name of the MtaVmta (direct or relay identity) this campaign should
+ * send through, tagged onto each message via an X-Virtual-MTA header so
+ * PMTA (process-x-virtual-mta yes is already enabled — see
+ * pmta_sources.conf) routes it through the right one. Undefined when not
+ * sending via an MTA server. */
+async function resolveMtaVmtaName(settings: CampaignSettings): Promise<string | undefined> {
+  if (settings.sendVia !== 'mta') return undefined
+  if (!settings.mtaVmtaId) throw new Error('No sending identity (VMTA) selected for this MTA server')
+  const vmta = await prisma.mtaVmta.findFirst({ where: { id: settings.mtaVmtaId, mtaServerId: settings.mtaServerId ?? undefined } })
+  if (!vmta) throw new Error('Selected sending identity no longer exists on this MTA server')
+  return vmta.name
 }
 
 async function resolveProxies(settings: CampaignSettings): Promise<EngineProxy[]> {
@@ -314,6 +334,9 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
     const cred = state.credentials[credIndex]!
     const from = buildFrom(cred, settings)
     const headers = parseHeaders(settings.headersRaw)
+    // Tag the message so PMTA routes it through the chosen direct/relay
+    // identity instead of whatever its default vmta would be.
+    if (state.mtaVmtaName) headers['X-Virtual-MTA'] = state.mtaVmtaName
 
     for (let i = 0; i < tos.length; i++) {
       const to = tos[i]!
@@ -501,6 +524,7 @@ export async function startCampaign(campaignId: number) {
   const smtp = await resolveSmtp(settings)
   const proxies = await resolveProxies(settings)
   const mtaServerName = await resolveMtaServerName(settings)
+  const mtaVmtaName = await resolveMtaVmtaName(settings)
 
   const run = await prisma.campaignRun.create({
     data: {
@@ -523,6 +547,7 @@ export async function startCampaign(campaignId: number) {
     credentials,
     smtp,
     proxies,
+    mtaVmtaName,
     credentialQuota: Object.fromEntries(credentials.map(c => [c.id, settings.perCredential])),
     rrPointer: 0,
     queueIndex: 0,
@@ -566,6 +591,7 @@ export async function resumeCampaign(campaignId: number) {
   const credentials = await resolveCredentials(settings)
   const smtp = await resolveSmtp(settings)
   const proxies = await resolveProxies(settings)
+  const mtaVmtaName = await resolveMtaVmtaName(settings)
 
   const prevQuota = (campaign.credentialQuota as Record<string, number>) || {}
   const credentialQuota: Record<string, number> = {}
@@ -585,6 +611,7 @@ export async function resumeCampaign(campaignId: number) {
     credentials,
     smtp,
     proxies,
+    mtaVmtaName,
     credentialQuota,
     rrPointer: campaign.rrPointer,
     queueIndex: Math.min(campaign.queueIndex, recipients.length),

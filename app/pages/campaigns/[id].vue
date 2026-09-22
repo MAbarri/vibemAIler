@@ -32,6 +32,7 @@ interface CampaignSettings {
   offerLinkCloaking?: boolean
   sendVia?: 'smtp' | 'mta'
   mtaServerId?: number | null
+  mtaVmtaId?: number | null
 }
 
 interface CampaignData {
@@ -177,7 +178,8 @@ const form = reactive<CampaignSettings>({
   offerLinkUrl: '',
   offerLinkCloaking: true,
   sendVia: 'smtp',
-  mtaServerId: null
+  mtaServerId: null,
+  mtaVmtaId: null
 })
 const nameEdit = ref('')
 
@@ -440,6 +442,40 @@ const previewEmail = computed(() => form.testTo || 'test@example.com')
 const previewSubject = computed(() => applyPlaceholders(form.subject, previewEmail.value, previewLinks.value) || '(no subject)')
 const previewText = computed(() => applyPlaceholders(form.text, previewEmail.value, previewLinks.value) || '')
 const previewHtml = computed(() => applyPlaceholders(form.html, previewEmail.value, previewLinks.value) || '')
+
+// ---------- MTA identity (VMTA) picker ----------
+
+interface MtaVmtaOption {
+  id: number
+  name: string
+  label: string | null
+  type: 'direct' | 'relay'
+}
+
+const mtaVmtas = ref<MtaVmtaOption[]>([])
+watch(() => form.mtaServerId, async (mtaServerId) => {
+  mtaVmtas.value = []
+  if (!mtaServerId) return
+  mtaVmtas.value = await $fetch<MtaVmtaOption[]>(`/api/mta-servers/${mtaServerId}/vmtas`)
+}, { immediate: true })
+
+const mtaVmtaOptions = computed(() => mtaVmtas.value.map(v => ({
+  label: `${v.label || v.name} (${v.type})`,
+  value: v.id
+})))
+
+// Keep the saved identity if it's still valid for the current server; only
+// fall back to the first one if there's no saved choice or it's stale.
+watch(mtaVmtas, (list) => {
+  if (!list.length) {
+    form.mtaVmtaId = null
+    return
+  }
+  const stillValid = list.some(v => v.id === form.mtaVmtaId)
+  if (!stillValid) form.mtaVmtaId = list[0]!.id
+})
+
+const mtaModeIncomplete = computed(() => form.sendVia === 'mta' && (!form.mtaServerId || !form.mtaVmtaId))
 
 // ---------- MTA relay trust check ----------
 
@@ -898,7 +934,7 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
         </div>
         <UButton
           :loading="testSending"
-          :disabled="!form.testTo || !form.testCredentialId"
+          :disabled="!form.testTo || !form.testCredentialId || mtaModeIncomplete"
           class="self-start"
           @click="sendTest"
         >
@@ -948,6 +984,29 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
                 class="text-xs text-muted mt-1.5"
               >
                 No installed MTA servers yet. <NuxtLink to="/mta-servers" class="text-primary hover:underline">Set one up</NuxtLink> first.
+              </p>
+            </UFormField>
+
+            <UFormField
+              v-if="form.mtaServerId"
+              label="Identity"
+              hint="Which sending identity (direct or relay) on this server to use"
+              class="max-w-sm"
+            >
+              <USelectMenu
+                :model-value="form.mtaVmtaId ?? undefined"
+                :items="mtaVmtaOptions"
+                value-key="value"
+                :disabled="!editable"
+                class="w-full"
+                placeholder="Select an identity"
+                @update:model-value="(v) => (form.mtaVmtaId = v ?? null)"
+              />
+              <p
+                v-if="mtaVmtaOptions.length === 0"
+                class="text-xs text-muted mt-1.5"
+              >
+                No VMTAs configured on this server yet. <NuxtLink :to="`/mta-servers/${form.mtaServerId}`" class="text-primary hover:underline">Add one</NuxtLink> first.
               </p>
             </UFormField>
 
@@ -1059,6 +1118,7 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
             color="primary"
             icon="i-lucide-play"
             :loading="acting"
+            :disabled="mtaModeIncomplete"
             @click="callAction('start')"
           >
             Start campaign

@@ -202,6 +202,152 @@ async function addTrustedIp() {
     addingTrustedIp.value = false
   }
 }
+
+// ---------- Virtual MTAs (direct + relay sending identities) ----------
+// A server can have several named <virtual-mta> blocks — a "direct" one
+// sending straight from this VPS's own IP (needs PTR set up at your host),
+// and/or "relay" ones that instead forward through an upstream SMTP host
+// (Gmail, Seznam, any ESP you have credentials for — no DNS/PTR needed).
+// Campaigns pick one per send (X-Virtual-MTA header) — see campaignEngine.ts.
+
+interface MtaVmtaData {
+  id: number
+  name: string
+  label: string | null
+  type: 'direct' | 'relay'
+  sourceIp: string | null
+  heloDomain: string | null
+  relayHost: string | null
+  relayPort: number | null
+  relayUsername: string | null
+  hasRelayPassword: boolean
+  needsReview: boolean
+}
+
+const { data: vmtas, refresh: refreshVmtas } = await useFetch<MtaVmtaData[]>(() => `/api/mta-servers/${id.value}/vmtas`)
+
+const vmtaModalOpen = ref(false)
+const editingVmta = ref<MtaVmtaData | null>(null)
+const vmtaSaving = ref(false)
+const vmtaForm = reactive({
+  label: '',
+  type: 'direct' as 'direct' | 'relay',
+  sourceIp: '',
+  heloDomain: '',
+  relayHost: '',
+  relayPort: 587,
+  relayUsername: '',
+  relayPassword: ''
+})
+
+function openCreateVmta() {
+  editingVmta.value = null
+  vmtaForm.label = ''
+  vmtaForm.type = 'direct'
+  vmtaForm.sourceIp = ''
+  vmtaForm.heloDomain = ''
+  vmtaForm.relayHost = ''
+  vmtaForm.relayPort = 587
+  vmtaForm.relayUsername = ''
+  vmtaForm.relayPassword = ''
+  vmtaModalOpen.value = true
+}
+
+function openEditVmta(vmta: MtaVmtaData) {
+  editingVmta.value = vmta
+  vmtaForm.label = vmta.label || ''
+  vmtaForm.type = vmta.type
+  vmtaForm.sourceIp = vmta.sourceIp || ''
+  vmtaForm.heloDomain = vmta.heloDomain || ''
+  vmtaForm.relayHost = vmta.relayHost || ''
+  vmtaForm.relayPort = vmta.relayPort || 587
+  vmtaForm.relayUsername = vmta.relayUsername || ''
+  vmtaForm.relayPassword = ''
+  vmtaModalOpen.value = true
+}
+
+async function saveVmta() {
+  vmtaSaving.value = true
+  try {
+    const body: Record<string, unknown> = { label: vmtaForm.label }
+    if (vmtaForm.type === 'direct') {
+      body.sourceIp = vmtaForm.sourceIp
+      body.heloDomain = vmtaForm.heloDomain
+    } else {
+      body.relayHost = vmtaForm.relayHost
+      body.relayPort = vmtaForm.relayPort
+      body.relayUsername = vmtaForm.relayUsername
+      if (vmtaForm.relayPassword.trim()) body.relayPassword = vmtaForm.relayPassword
+    }
+
+    let res: { applyError?: string }
+    if (editingVmta.value) {
+      res = await $fetch(`/api/mta-servers/${id.value}/vmtas/${editingVmta.value.id}`, { method: 'PATCH', body })
+    } else {
+      body.type = vmtaForm.type
+      res = await $fetch(`/api/mta-servers/${id.value}/vmtas`, { method: 'POST', body })
+    }
+
+    if (res.applyError) {
+      toast.add({ title: 'Saved, but failed to apply to the server', description: res.applyError, color: 'warning' })
+    } else {
+      toast.add({ title: 'Saved', color: 'success' })
+    }
+    vmtaModalOpen.value = false
+    await refreshVmtas()
+  } catch (err: any) {
+    toast.add({ title: 'Save failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    vmtaSaving.value = false
+  }
+}
+
+const deletingVmta = ref<MtaVmtaData | null>(null)
+async function confirmDeleteVmta() {
+  if (!deletingVmta.value) return
+  try {
+    const res = await $fetch<{ applyError?: string }>(`/api/mta-servers/${id.value}/vmtas/${deletingVmta.value.id}`, { method: 'DELETE' })
+    toast.add(res.applyError
+      ? { title: 'Deleted, but failed to remove from the server', description: res.applyError, color: 'warning' }
+      : { title: 'Deleted', color: 'success' })
+    await refreshVmtas()
+  } catch (err: any) {
+    toast.add({ title: 'Delete failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    deletingVmta.value = null
+  }
+}
+
+const reapplyingVmtas = ref(false)
+async function reapplyVmtaConfigs() {
+  reapplyingVmtas.value = true
+  try {
+    await $fetch(`/api/mta-servers/${id.value}/vmtas/apply`, { method: 'POST' })
+    toast.add({ title: 'VMTA configs reapplied — pmta restarted', color: 'success' })
+    await refreshVmtas()
+  } catch (err: any) {
+    toast.add({ title: 'Failed to reapply', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    reapplyingVmtas.value = false
+  }
+}
+
+// Live reverse-DNS check for a direct VMTA's source IP — read-only (can't
+// fix PTR itself, that's set at your VPS host's control panel), just tells
+// you whether it's set up and matches the HELO domain yet.
+const ptrChecking = ref<number | null>(null)
+const ptrResults = reactive<Record<number, { hostnames: string[], matches: boolean }>>({})
+async function checkPtr(vmta: MtaVmtaData) {
+  ptrChecking.value = vmta.id
+  try {
+    const res = await $fetch<{ hostnames: string[], matches: boolean }>(`/api/mta-servers/${id.value}/vmtas/${vmta.id}/ptr-check`)
+    ptrResults[vmta.id] = res
+  } catch (err: any) {
+    toast.add({ title: 'PTR check failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    ptrChecking.value = null
+  }
+}
 </script>
 
 <template>
@@ -339,6 +485,135 @@ async function addTrustedIp() {
 
     <UCard v-if="server.status === 'installed'">
       <template #header>
+        <div class="flex items-center justify-between">
+          <span class="font-medium">Virtual MTAs</span>
+          <div class="flex items-center gap-2">
+            <UButton
+              icon="i-lucide-refresh-cw"
+              variant="ghost"
+              color="neutral"
+              size="xs"
+              :loading="reapplyingVmtas"
+              @click="reapplyVmtaConfigs"
+            >
+              Reapply configs
+            </UButton>
+            <UButton
+              icon="i-lucide-plus"
+              size="xs"
+              @click="openCreateVmta"
+            >
+              Add VMTA
+            </UButton>
+          </div>
+        </div>
+      </template>
+      <p class="text-sm text-muted mb-3">
+        Sending identities available on this PMTA instance — a <span class="font-mono">direct</span> one
+        sends straight from this VPS's own IP (needs a matching PTR record at your host), a
+        <span class="font-mono">relay</span> one instead forwards through an upstream SMTP host (Gmail, Seznam,
+        any ESP you have credentials for — no DNS/PTR needed). Campaigns pick one per send.
+      </p>
+      <div
+        v-if="vmtas?.length"
+        class="flex flex-col gap-3"
+      >
+        <div
+          v-for="vmta in vmtas"
+          :key="vmta.id"
+          class="rounded-lg border border-default p-3 flex flex-col gap-2"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="font-medium">{{ vmta.label || vmta.name }}</span>
+              <UBadge
+                :color="vmta.type === 'direct' ? 'info' : 'primary'"
+                variant="subtle"
+                size="sm"
+              >
+                {{ vmta.type }}
+              </UBadge>
+              <UBadge
+                v-if="vmta.needsReview"
+                color="warning"
+                variant="subtle"
+                size="sm"
+              >
+                needs review
+              </UBadge>
+            </div>
+            <div class="flex items-center gap-1">
+              <UButton
+                icon="i-lucide-pencil"
+                variant="ghost"
+                color="neutral"
+                size="xs"
+                @click="openEditVmta(vmta)"
+              />
+              <UButton
+                icon="i-lucide-trash-2"
+                variant="ghost"
+                color="error"
+                size="xs"
+                @click="deletingVmta = vmta"
+              />
+            </div>
+          </div>
+
+          <div
+            v-if="vmta.type === 'direct'"
+            class="text-sm text-muted flex flex-col gap-1"
+          >
+            <span>
+              Source IP: <span class="font-mono">{{ vmta.sourceIp || '—' }}</span> ·
+              HELO domain: <span class="font-mono">{{ vmta.heloDomain || '—' }}</span>
+            </span>
+            <div
+              v-if="vmta.sourceIp && vmta.heloDomain"
+              class="flex items-center gap-2"
+            >
+              <UButton
+                size="xs"
+                variant="soft"
+                color="neutral"
+                :loading="ptrChecking === vmta.id"
+                @click="checkPtr(vmta)"
+              >
+                Check PTR
+              </UButton>
+              <span
+                v-if="ptrResults[vmta.id]"
+                class="text-xs"
+                :class="ptrResults[vmta.id]!.matches ? 'text-success' : 'text-warning'"
+              >
+                {{ ptrResults[vmta.id]!.matches
+                  ? `✓ PTR matches (${ptrResults[vmta.id]!.hostnames.join(', ')})`
+                  : ptrResults[vmta.id]!.hostnames.length
+                    ? `PTR set to ${ptrResults[vmta.id]!.hostnames.join(', ')} — doesn't match ${vmta.heloDomain}`
+                    : `No PTR record found for ${vmta.sourceIp} — ask your VPS host to set it to ${vmta.heloDomain}`
+                }}
+              </span>
+            </div>
+          </div>
+          <div
+            v-else
+            class="text-sm text-muted"
+          >
+            Relays via <span class="font-mono">{{ vmta.relayHost }}:{{ vmta.relayPort }}</span>
+            as <span class="font-mono">{{ vmta.relayUsername }}</span>
+          </div>
+        </div>
+      </div>
+      <p
+        v-else
+        class="text-sm text-muted"
+      >
+        No virtual MTAs configured yet — add a direct or relay identity above.
+      </p>
+    </UCard>
+
+    <UCard v-if="server.status === 'installed'">
+      <template #header>
         <span class="font-medium">Trusted relay IPs</span>
       </template>
       <div class="flex flex-col gap-3">
@@ -437,5 +712,134 @@ async function addTrustedIp() {
         class="w-full h-[720px] rounded-md border border-default"
       />
     </UCard>
+
+    <UModal
+      v-model:open="vmtaModalOpen"
+      :title="editingVmta ? 'Edit VMTA' : 'Add VMTA'"
+    >
+      <template #body>
+        <div class="flex flex-col gap-4">
+          <UFormField label="Label">
+            <UInput
+              v-model="vmtaForm.label"
+              placeholder="e.g. Gmail relay"
+              class="w-full"
+            />
+          </UFormField>
+
+          <UFormField
+            v-if="!editingVmta"
+            label="Type"
+          >
+            <URadioGroup
+              v-model="vmtaForm.type"
+              orientation="horizontal"
+              :items="[{ label: 'Direct', value: 'direct' }, { label: 'Relay', value: 'relay' }]"
+            />
+          </UFormField>
+
+          <template v-if="vmtaForm.type === 'direct'">
+            <UFormField
+              label="Source IP"
+              hint="A real IP already assigned to this VPS"
+            >
+              <UInput
+                v-model="vmtaForm.sourceIp"
+                placeholder="203.0.113.10"
+                class="w-full font-mono"
+              />
+            </UFormField>
+            <UFormField
+              label="HELO domain"
+              hint="Ideally has a PTR record pointing back at the source IP above"
+            >
+              <UInput
+                v-model="vmtaForm.heloDomain"
+                placeholder="smtp.mydomain.com"
+                class="w-full font-mono"
+              />
+            </UFormField>
+          </template>
+          <template v-else>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <UFormField label="Relay host">
+                <UInput
+                  v-model="vmtaForm.relayHost"
+                  placeholder="smtp.gmail.com"
+                  class="w-full font-mono"
+                />
+              </UFormField>
+              <UFormField label="Port">
+                <UInput
+                  v-model.number="vmtaForm.relayPort"
+                  type="number"
+                  class="w-full"
+                />
+              </UFormField>
+            </div>
+            <UFormField label="Username">
+              <UInput
+                v-model="vmtaForm.relayUsername"
+                class="w-full"
+              />
+            </UFormField>
+            <UFormField
+              label="Password"
+              :hint="editingVmta ? 'Leave blank to keep the current password' : undefined"
+            >
+              <UInput
+                v-model="vmtaForm.relayPassword"
+                type="password"
+                class="w-full"
+              />
+            </UFormField>
+          </template>
+        </div>
+      </template>
+      <template #footer>
+        <div class="flex justify-end gap-2 w-full">
+          <UButton
+            variant="ghost"
+            color="neutral"
+            @click="vmtaModalOpen = false"
+          >
+            Cancel
+          </UButton>
+          <UButton
+            :loading="vmtaSaving"
+            @click="saveVmta"
+          >
+            Save
+          </UButton>
+        </div>
+      </template>
+    </UModal>
+
+    <UModal
+      :open="!!deletingVmta"
+      title="Delete VMTA?"
+      @update:open="(v) => { if (!v) deletingVmta = null }"
+    >
+      <template #body>
+        <p>Remove "<strong>{{ deletingVmta?.label || deletingVmta?.name }}</strong>" from this server?</p>
+      </template>
+      <template #footer>
+        <div class="flex justify-end gap-2 w-full">
+          <UButton
+            variant="ghost"
+            color="neutral"
+            @click="deletingVmta = null"
+          >
+            Cancel
+          </UButton>
+          <UButton
+            color="error"
+            @click="confirmDeleteVmta"
+          >
+            Delete
+          </UButton>
+        </div>
+      </template>
+    </UModal>
   </div>
 </template>

@@ -39,9 +39,73 @@ function renderTemplate(content: string, vars: Record<string, string>): string {
   return out
 }
 
-function sanitizeVmtaName(name: string): string {
+export function sanitizeVmtaName(name: string): string {
   const cleaned = name.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
   return cleaned || 'vmta'
+}
+
+/** Sanitizes `seed` into a valid PMTA vmta name, appending "-2", "-3", ...
+ * if needed to avoid colliding with an existing vmta on the same server
+ * (name is unique per mtaServerId — see MtaVmta.@@unique). */
+export async function generateUniqueVmtaName(mtaServerId: number, seed: string, excludeId?: number): Promise<string> {
+  const base = sanitizeVmtaName(seed)
+  const existing = await prisma.mtaVmta.findMany({
+    where: { mtaServerId, ...(excludeId ? { id: { not: excludeId } } : {}) },
+    select: { name: true }
+  })
+  const taken = new Set(existing.map(v => v.name))
+  if (!taken.has(base)) return base
+  let n = 2
+  while (taken.has(`${base}-${n}`)) n++
+  return `${base}-${n}`
+}
+
+interface VmtaRow {
+  name: string
+  type: string
+  sourceIp: string | null
+  heloDomain: string | null
+  relayHost: string | null
+  relayPort: number | null
+  relayUsername: string | null
+  relayPassword: string | null
+}
+
+/** Builds a single named <virtual-mta> block for one MtaVmta row.
+ *
+ * type = 'direct': PMTA connects straight to the recipient's mail server
+ * from sourceIp, presenting heloDomain — same shape as the bundled
+ * vmta.tpl, just rendered per-row instead of once per server.
+ *
+ * type = 'relay': PMTA instead forwards through an upstream authenticated
+ * SMTP host (relayHost:relayPort) — same shape as the bundled (previously
+ * unused) smtp-vmta.tpl, except smtp-source-ip is only included when a
+ * sourceIp was actually provided (most single-IP VPSes don't need one —
+ * PMTA falls back to the box's default outbound route). */
+function renderVmtaBlock(vmta: VmtaRow): string {
+  if (vmta.type === 'relay') {
+    const password = vmta.relayPassword ? decryptSecret(vmta.relayPassword) : ''
+    const lines = [`<virtual-mta ${vmta.name}>`]
+    if (vmta.sourceIp) lines.push(`    smtp-source-ip ${vmta.sourceIp}`)
+    lines.push(
+      '    <domain *>',
+      '        use-unencrypted-plain-auth yes',
+      `        auth-username ${vmta.relayUsername || ''}`,
+      `        auth-password ${password}`,
+      `        route ${vmta.relayHost}:${vmta.relayPort}`,
+      '        use-starttls yes',
+      '        require-starttls yes',
+      '    </domain>',
+      '</virtual-mta>'
+    )
+    return lines.join('\n')
+  }
+
+  return [
+    `<virtual-mta ${vmta.name}>`,
+    `    smtp-source-host ${vmta.sourceIp} ${vmta.heloDomain}`,
+    '</virtual-mta>'
+  ].join('\n')
 }
 
 /** Parses MtaServer.trustedRelayIps ("one IP/CIDR per line", commas also
@@ -300,20 +364,12 @@ async function runInstall(serverId: number, controller: InstallController) {
       await appendLog(`Uploaded /etc/pmta/parameters/${file}`)
     }
 
-    // 5. Render this server's own <virtual-mta> block and upload it.
+    // 5. Render + upload every configured <virtual-mta> block for this
+    // server (direct and/or relay identities — see MtaVmta) and clean up
+    // any stale ones. Restart is deferred to step 7 below (which restarts
+    // both pmta + pmtahttp together), so skip it here.
     checkCancelled()
-    const vmtaTpl = await readFile(join(ASSETS_DIR, 'configs', 'vmta.tpl'), 'utf8')
-    const vmtaName = sanitizeVmtaName(server.name)
-    const vmtaContent = renderTemplate(vmtaTpl, {
-      vmta: vmtaName,
-      ip: server.host,
-      domain: server.host,
-      dkim: ''
-    })
-    const vmtaLocalPath = join(tmpDir, `${vmtaName}.conf`)
-    await writeFile(vmtaLocalPath, vmtaContent, 'utf8')
-    await ssh.putFile(vmtaLocalPath, `/etc/pmta/vmtas/${vmtaName}.conf`)
-    await appendLog(`Uploaded /etc/pmta/vmtas/${vmtaName}.conf`)
+    await applyVmtaConfigs(serverId, { ssh, appendLog, skipRestart: true })
 
     // 6. Upload the account's real PMTA license, if one has been entered in
     // Settings. Without it PMTA runs in its own unlicensed/trial mode.
@@ -416,5 +472,83 @@ export async function addTrustedRelayIp(serverId: number, ip: string) {
   } finally {
     ssh.dispose()
     if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+/**
+ * Renders + uploads every MtaVmta row configured for this server into its
+ * own /etc/pmta/vmtas/<name>.conf, removes any stale files no longer backed
+ * by a row (so deleted VMTAs actually disappear from the box too), and
+ * restarts pmta so the change takes effect — all without a full RPM
+ * reinstall. Used by:
+ *   - the vmta CRUD endpoints (create/update/delete), applied immediately
+ *   - a manual "Reapply VMTA configs" button, for drift-repair
+ *   - runInstall() itself (via an already-open ssh connection + skipRestart,
+ *     since that flow does its own combined pmta+pmtahttp restart afterwards)
+ *
+ * A single bad row (e.g. a 'direct' one still missing sourceIp) is skipped
+ * with a logged warning rather than aborting the whole apply, so one
+ * incomplete/needs-review VMTA doesn't block the others from going live.
+ */
+export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH, appendLog?: LogFn, skipRestart?: boolean }) {
+  const server = await prisma.mtaServer.findUniqueOrThrow({ where: { id: serverId } })
+  const vmtas = await prisma.mtaVmta.findMany({ where: { mtaServerId: serverId }, orderBy: { id: 'asc' } })
+
+  const log: LogFn = opts?.appendLog || (async () => {})
+  const ssh = opts?.ssh || new NodeSSH()
+  const ownsSsh = !opts?.ssh
+  let tmpDir: string | undefined
+
+  try {
+    if (ownsSsh) {
+      const password = decryptSecret(server.sshPassword)
+      await ssh.connect({ host: server.host, port: server.sshPort, username: server.sshUser, password, readyTimeout: 20000 })
+    }
+
+    tmpDir = await mkdtemp(join(tmpdir(), 'pmta-vmtas-'))
+
+    // Remove stale vmta files (no longer backed by a DB row) before
+    // uploading the current set.
+    const existing = await ssh.execCommand('ls /etc/pmta/vmtas/*.conf 2>/dev/null')
+    const existingNames = existing.stdout
+      .split('\n')
+      .map(l => l.trim())
+      .filter(Boolean)
+      .map(p => p.split('/').pop()!.replace(/\.conf$/, ''))
+    const currentNames = new Set(vmtas.map(v => v.name))
+    for (const name of existingNames) {
+      if (!currentNames.has(name)) {
+        await ssh.execCommand(`rm -f /etc/pmta/vmtas/${name}.conf`)
+        await log(`Removed stale /etc/pmta/vmtas/${name}.conf`)
+      }
+    }
+
+    for (const vmta of vmtas) {
+      if (vmta.type === 'direct' && (!vmta.sourceIp || !vmta.heloDomain)) {
+        await log(`Skipping "${vmta.name}" — direct VMTA is missing a source IP and/or HELO domain (needs review).`)
+        continue
+      }
+      if (vmta.type === 'relay' && (!vmta.relayHost || !vmta.relayPort || !vmta.relayUsername)) {
+        await log(`Skipping "${vmta.name}" — relay VMTA is missing host/port/username.`)
+        continue
+      }
+
+      const content = renderVmtaBlock(vmta)
+      const localPath = join(tmpDir, `${vmta.name}.conf`)
+      await writeFile(localPath, content, 'utf8')
+      await ssh.putFile(localPath, `/etc/pmta/vmtas/${vmta.name}.conf`)
+      await log(`Uploaded /etc/pmta/vmtas/${vmta.name}.conf (${vmta.type})`)
+    }
+
+    if (!opts?.skipRestart) {
+      const restart = await ssh.execCommand('systemctl restart pmta')
+      if (restart.code !== 0) {
+        throw new Error(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}`)
+      }
+      await log('pmta restarted.')
+    }
+  } finally {
+    if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    if (ownsSsh) ssh.dispose()
   }
 }

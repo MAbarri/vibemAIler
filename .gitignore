@@ -24,3 +24,9 @@ logs
 !.env.example
 
 /generated/prisma
+
+# Third-party reference material (not part of the shipped app; kept locally
+# only for looking up how the original iResponse tool modeled things like
+# multiple PMTA virtual-mtas per server).
+/reference
+

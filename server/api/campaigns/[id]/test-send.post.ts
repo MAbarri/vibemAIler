@@ -26,12 +26,18 @@ export default defineEventHandler(async (event) => {
   // connection+auth changes when relaying through an MTA server instead of
   // sending directly to the sender list's own SMTP host.
   let smtp: { host: string, port: number, secure: boolean, proxy?: string, noAuth?: boolean }
+  let mtaVmtaName: string | undefined
   if (settings.sendVia === 'mta') {
     if (!settings.mtaServerId) throw createError({ statusCode: 400, statusMessage: 'No MTA server selected' })
     const mtaServer = await prisma.mtaServer.findUnique({ where: { id: settings.mtaServerId } })
     if (!mtaServer) throw createError({ statusCode: 400, statusMessage: 'Selected MTA server no longer exists' })
     if (mtaServer.status !== 'installed') throw createError({ statusCode: 400, statusMessage: 'Selected MTA server is not installed yet' })
     smtp = { host: mtaServer.host, port: MTA_RELAY_PORT, secure: false, noAuth: true }
+
+    if (!settings.mtaVmtaId) throw createError({ statusCode: 400, statusMessage: 'No sending identity (VMTA) selected' })
+    const vmta = await prisma.mtaVmta.findFirst({ where: { id: settings.mtaVmtaId, mtaServerId: settings.mtaServerId } })
+    if (!vmta) throw createError({ statusCode: 400, statusMessage: 'Selected sending identity no longer exists on this MTA server' })
+    mtaVmtaName = vmta.name
   } else {
     const proxyIds: number[] = settings.proxyIds || []
     let proxyUrl: string | undefined
@@ -65,6 +71,9 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
+    const headers = parseHeaders(settings.headersRaw)
+    if (mtaVmtaName) headers['X-Virtual-MTA'] = mtaVmtaName
+
     const info = await sendOne({
       smtp,
       credential: { email: cred.email, pass: cred.password },
@@ -74,7 +83,7 @@ export default defineEventHandler(async (event) => {
       text: settings.text,
       html: settings.html,
       encoding: settings.encoding,
-      headers: parseHeaders(settings.headersRaw),
+      headers,
       links
     })
     return { ok: true, messageId: info.messageId, usedCredential: cred.email }

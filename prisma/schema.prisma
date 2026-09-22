@@ -352,10 +352,64 @@ model MtaServer {
   // fix-flow when sending through this server from an untrusted app IP.
   trustedRelayIps String @default("") @db.Text
 
+  vmtas MtaVmta[]
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@map("mta_servers")
+}
+
+// A single named PMTA <virtual-mta> block on a given MtaServer. A server can
+// have several of these — e.g. one "direct" identity sending straight from
+// the VPS's own IP, plus multiple "relay" identities that instead forward
+// through an upstream authenticated SMTP host (Gmail, Seznam, any ESP you
+// have credentials for). Campaigns pick one per send (see
+// CampaignSettings.mtaVmtaId) and the engine tags the message with an
+// `X-Virtual-MTA: <name>` header so PMTA routes it through the right one
+// (process-x-virtual-mta yes is already enabled — see pmta_sources.conf /
+// pmta_mail_access.conf).
+model MtaVmta {
+  id          Int       @id @default(autoincrement())
+  mtaServerId Int
+  mtaServer   MtaServer @relation(fields: [mtaServerId], references: [id], onDelete: Cascade)
+
+  // Sanitized identifier — used both as PMTA's <virtual-mta NAME> and the
+  // X-Virtual-MTA header value. Must be unique per server.
+  name  String
+  label String? // freeform, e.g. "Gmail relay", "Seznam relay", "Direct — mydomain.com"
+  type  String // 'direct' | 'relay'
+
+  // type = 'direct': PMTA connects straight to the recipient's mail server
+  // from this IP, presenting this HELO domain. Requires sourceIp to be a
+  // real IP already assigned to the VPS, and ideally a matching PTR record
+  // (see the "Virtual MTAs" card on the MTA server detail page for the
+  // exact values to configure at your VPS host).
+  sourceIp   String?
+  heloDomain String?
+
+  // type = 'relay': PMTA instead forwards through this upstream SMTP host
+  // using SMTP AUTH — no DNS/PTR requirements on this VPS, since delivery
+  // reputation is whichever upstream provider this points at. Standalone
+  // credentials (not tied to an existing Sender List) so this can point at
+  // literally any SMTP relay/ESP.
+  relayHost     String?
+  relayPort     Int?
+  relayUsername String?
+  // AES-encrypted at rest, like MtaServer.sshPassword.
+  relayPassword String?
+
+  // Set on rows auto-created by the migration that backfilled existing
+  // installed servers (see 20260922_add_mta_vmtas) — their sourceIp came
+  // from MtaServer.host, which may not actually be a literal IP (the bug
+  // that started all this). Cleared once the admin confirms/fixes the row.
+  needsReview Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([mtaServerId, name])
+  @@map("mta_vmtas")
 }
 
 // Singleton row (id is always 1) holding app-wide third-party API credentials
