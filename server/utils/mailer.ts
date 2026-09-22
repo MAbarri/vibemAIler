@@ -1,10 +1,17 @@
 import nodemailer from 'nodemailer'
+import { applyPlaceholders, type PlaceholderLinks } from '#shared/utils/placeholders'
 
 export interface SmtpSettings {
   host: string
   port: number
   secure: boolean
   proxy?: string
+  // Set when relaying through an MtaServer (PowerMTA) that trusts this
+  // app's IP instead of requiring SMTP AUTH — see MtaServer.trustedRelayIps
+  // and server/utils/mtaServerInstall.ts. No `credential` login is sent in
+  // this case; PMTA only cares that the connection comes from a trusted
+  // source IP.
+  noAuth?: boolean
 }
 
 export interface SendCredential {
@@ -15,24 +22,25 @@ export interface SendCredential {
 // Cache transporters per "email|host|port|secure|proxy" so we don't reconnect for every message.
 const transporterCache = new Map<string, ReturnType<typeof nodemailer.createTransport>>()
 
-function getTransporter({ host, port, secure, authUser, pass, proxy }: {
+function getTransporter({ host, port, secure, authUser, pass, proxy, noAuth }: {
   host: string
   port: number
   secure: boolean
   authUser: string
   pass: string
   proxy?: string
+  noAuth?: boolean
 }) {
-  const key = `${authUser}|${host}|${port}|${secure}|${proxy || ''}`
+  const key = `${noAuth ? '(no-auth)' : authUser}|${host}|${port}|${secure}|${proxy || ''}`
   const cached = transporterCache.get(key)
   if (cached) return cached
 
   const transportOptions: Record<string, unknown> = {
     host,
     port: Number(port),
-    secure: !!secure,
-    auth: { user: authUser, pass }
+    secure: !!secure
   }
+  if (!noAuth) transportOptions.auth = { user: authUser, pass }
   if (proxy) transportOptions.proxy = proxy
 
   const transporter = nodemailer.createTransport(transportOptions)
@@ -64,34 +72,6 @@ export function parseHeaders(raw?: string): Record<string, string> {
   return headers
 }
 
-export interface PlaceholderLinks {
-  unsubscribeUrl: string
-  preferencesUrl: string
-  offerUrl?: string
-}
-
-/** Very small {{email}}/{{unsubscribe_link}}/{{preferences_link}}/{{offer_link}}
- * placeholder support for personalization. unsubscribe/preferences links are
- * static (same URL for everyone) — the unsubscribe/preferences pages just
- * ask the visitor to type their own email rather than relying on a
- * per-recipient secure token. {{offer_link}} is likewise the same shortened
- * (Sink) URL for every recipient in a given campaign run — see
- * campaignEngine.ts, which resolves it once per run from the campaign's
- * settings, not per recipient. */
-function applyPlaceholders(str: string | undefined, to: string, links?: PlaceholderLinks): string | undefined {
-  if (!str) return str
-  let result = str.replace(/{{\s*email\s*}}/gi, to)
-  if (links) {
-    result = result
-      .replace(/{{\s*unsubscribe_link\s*}}/gi, links.unsubscribeUrl)
-      .replace(/{{\s*preferences_link\s*}}/gi, links.preferencesUrl)
-    if (links.offerUrl) {
-      result = result.replace(/{{\s*offer_link\s*}}/gi, links.offerUrl)
-    }
-  }
-  return result
-}
-
 export async function sendOne({ smtp, credential, from, to, subject, text, html, encoding, headers, links }: {
   smtp: SmtpSettings
   credential: SendCredential
@@ -110,7 +90,8 @@ export async function sendOne({ smtp, credential, from, to, subject, text, html,
     secure: smtp.secure,
     authUser: credential.email, // SMTP login must be the full email address
     pass: credential.pass,
-    proxy: smtp.proxy
+    proxy: smtp.proxy,
+    noAuth: smtp.noAuth
   })
 
   const mail: Record<string, unknown> = {

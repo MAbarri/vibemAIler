@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { applyPlaceholders } from '#shared/utils/placeholders'
+
 interface CampaignSettings {
   listId: number | null
   senderListId: number | null
@@ -28,6 +30,8 @@ interface CampaignSettings {
   offerLinkSlug?: string
   offerLinkUrl?: string
   offerLinkCloaking?: boolean
+  sendVia?: 'smtp' | 'mta'
+  mtaServerId?: number | null
 }
 
 interface CampaignData {
@@ -64,6 +68,7 @@ interface CampaignRun {
   maxEmails: number
   listName: string | null
   senderListName: string | null
+  mtaServerName: string | null
   sentCount: number
   failedCount: number
   skippedCount: number
@@ -101,6 +106,13 @@ const { data: senderLists } = await useFetch<{
 const { data: proxies } = await useFetch<{ id: number, name: string, url: string }[]>('/api/proxies')
 const { data: offers } = await useFetch<{ id: number, name: string, status: string, campaignId: number }[]>('/api/offers')
 const { data: linkDomains } = await useFetch<{ id: number, domain: string, label: string | null }[]>('/api/link-domains')
+const { data: mtaServers, refresh: refreshMtaServers } = await useFetch<{
+  id: number
+  name: string
+  host: string
+  status: string
+  trustedRelayIps: string
+}[]>('/api/mta-servers')
 
 const listOptions = computed(() => (lists.value || []).map(l => ({ label: `${l.name} (${l.count})`, value: l.id })))
 const selectedList = computed(() => (lists.value || []).find(l => l.id === form.listId))
@@ -108,6 +120,9 @@ const senderListOptions = computed(() => (senderLists.value || []).map(s => ({ l
 const proxyOptions = computed(() => (proxies.value || []).map(p => ({ label: `${p.name} (${p.url.replace(/:\/\/.*@/, '://***@')})`, value: p.id })))
 const offerOptions = computed(() => (offers.value || []).map(o => ({ label: `${o.name} (${o.status})`, value: o.id })))
 const linkDomainOptions = computed(() => (linkDomains.value || []).map(d => ({ label: d.label ? `${d.domain} — ${d.label}` : d.domain, value: d.id })))
+const installedMtaServers = computed(() => (mtaServers.value || []).filter(s => s.status === 'installed'))
+const mtaServerOptions = computed(() => installedMtaServers.value.map(s => ({ label: `${s.name} (${s.host})`, value: s.id })))
+const selectedMtaServer = computed(() => installedMtaServers.value.find(s => s.id === form.mtaServerId))
 
 const recipientFilterOptions = [
   { label: 'All', value: 'all' },
@@ -160,7 +175,9 @@ const form = reactive<CampaignSettings>({
   linkDomainId: null,
   offerLinkSlug: '',
   offerLinkUrl: '',
-  offerLinkCloaking: true
+  offerLinkCloaking: true,
+  sendVia: 'smtp',
+  mtaServerId: null
 })
 const nameEdit = ref('')
 
@@ -404,6 +421,97 @@ async function sendTest() {
 }
 
 const activeTab = ref('text')
+
+// ---------- Preview ----------
+
+const previewOpen = ref(false)
+const previewDevice = ref<'desktop' | 'mobile'>('desktop')
+const runtimeConfig = useRuntimeConfig()
+
+const previewLinks = computed(() => {
+  const baseUrl = (runtimeConfig.public?.baseUrl || 'http://localhost:3000').replace(/\/$/, '')
+  return {
+    unsubscribeUrl: `${baseUrl}/unsubscribe`,
+    preferencesUrl: `${baseUrl}/preferences`,
+    offerUrl: form.offerLinkUrl || undefined
+  }
+})
+const previewEmail = computed(() => form.testTo || 'test@example.com')
+const previewSubject = computed(() => applyPlaceholders(form.subject, previewEmail.value, previewLinks.value) || '(no subject)')
+const previewText = computed(() => applyPlaceholders(form.text, previewEmail.value, previewLinks.value) || '')
+const previewHtml = computed(() => applyPlaceholders(form.html, previewEmail.value, previewLinks.value) || '')
+
+// ---------- MTA relay trust check ----------
+
+// This app relays through PMTA unauthenticated, trusted purely by source IP
+// (see MtaServer.trustedRelayIps / server/utils/mtaServerInstall.ts) — so
+// whenever an MTA server is selected, check whether *this app server's*
+// outbound IP (not the browser's) is already on that server's trusted list,
+// and offer a one-click fix if not.
+const myIp = ref<string | null>(null)
+const checkingTrust = ref(false)
+async function detectMyIp() {
+  checkingTrust.value = true
+  try {
+    const res = await $fetch<{ ip: string }>('/api/utils/my-ip')
+    myIp.value = res.ip
+  } catch {
+    myIp.value = null
+  } finally {
+    checkingTrust.value = false
+  }
+}
+
+const relayIpTrusted = computed(() => {
+  if (!selectedMtaServer.value || !myIp.value) return true // unknown yet — don't warn prematurely
+  const trusted = selectedMtaServer.value.trustedRelayIps
+    .split(/[\n,]/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  return trusted.includes(myIp.value)
+})
+
+watch(() => form.mtaServerId, (mtaServerId) => {
+  if (mtaServerId && !myIp.value) detectMyIp()
+}, { immediate: true })
+
+const addingTrustedIp = ref(false)
+async function addTrustedIp() {
+  if (!form.mtaServerId || !myIp.value) return
+  addingTrustedIp.value = true
+  try {
+    await $fetch(`/api/mta-servers/${form.mtaServerId}/trusted-ips`, {
+      method: 'POST',
+      body: { ip: myIp.value }
+    })
+    await refreshMtaServers()
+    toast.add({ title: `Trusted ${myIp.value} — pmta restarted`, color: 'success' })
+  } catch (err: any) {
+    toast.add({ title: 'Failed to add trusted IP', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    addingTrustedIp.value = false
+  }
+}
+
+// ---------- MTA monitor preview ----------
+
+const mtaMonitorRefreshCounter = ref(0)
+let mtaMonitorTimer: ReturnType<typeof setInterval> | undefined
+watch(() => form.mtaServerId, (mtaServerId) => {
+  if (mtaMonitorTimer) {
+    clearInterval(mtaMonitorTimer)
+    mtaMonitorTimer = undefined
+  }
+  if (mtaServerId) {
+    mtaMonitorTimer = setInterval(() => {
+      mtaMonitorRefreshCounter.value++
+    }, 5000)
+  }
+}, { immediate: true })
+onUnmounted(() => {
+  if (mtaMonitorTimer) clearInterval(mtaMonitorTimer)
+})
+const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form.mtaServerId}/proxy/?_=${mtaMonitorRefreshCounter.value}` : '')
 </script>
 
 <template>
@@ -460,11 +568,8 @@ const activeTab = ref('text')
     />
 
     <!-- Recipients & Senders -->
-    <UCard>
-      <template #header>
-        <span class="font-medium">1. Recipients &amp; Senders</span>
-      </template>
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+    <SectionCard title="1. Recipients &amp; Senders">
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <UFormField label="Recipient list">
           <USelectMenu
             :model-value="form.listId ?? undefined"
@@ -525,14 +630,18 @@ const activeTab = ref('text')
           edit
         </NuxtLink>
       </div>
-    </UCard>
+    </SectionCard>
 
     <!-- Proxy -->
-    <UCard>
-      <template #header>
-        <span class="font-medium">2. Proxy</span>
-      </template>
+    <SectionCard title="2. Proxy">
       <div class="flex flex-col gap-4">
+        <p
+          v-if="form.sendVia === 'mta'"
+          class="text-sm text-muted"
+        >
+          Not applicable while sending via an MTA server (outbound mail already routes through
+          that server's own VPS IP) — see section 6.
+        </p>
         <UFormField
           label="Proxies"
           hint="none selected = direct connection. Select 2+ to rotate between them."
@@ -542,7 +651,7 @@ const activeTab = ref('text')
             :items="proxyOptions"
             value-key="value"
             multiple
-            :disabled="!editable"
+            :disabled="!editable || form.sendVia === 'mta'"
             class="w-full"
             placeholder="Select proxies (optional)"
           />
@@ -557,7 +666,7 @@ const activeTab = ref('text')
             v-model.number="form.proxyRotateEvery"
             type="number"
             min="1"
-            :disabled="!editable"
+            :disabled="!editable || form.sendVia === 'mta'"
             class="w-full"
           />
         </UFormField>
@@ -565,13 +674,10 @@ const activeTab = ref('text')
           No proxies configured yet. <NuxtLink to="/proxies" class="text-primary hover:underline">Add one</NuxtLink> to use it here.
         </p>
       </div>
-    </UCard>
+    </SectionCard>
 
     <!-- Offer link -->
-    <UCard>
-      <template #header>
-        <span class="font-medium">3. Offer link (optional)</span>
-      </template>
+    <SectionCard title="3. Offer link (optional)">
       <div class="flex flex-col gap-4">
         <p class="text-sm text-muted">
           Pick a synced MaxBounty offer and one of your Sink-bound domains, then generate a
@@ -642,12 +748,19 @@ const activeTab = ref('text')
           />
         </div>
       </div>
-    </UCard>
+    </SectionCard>
 
     <!-- Message -->
-    <UCard>
-      <template #header>
-        <span class="font-medium">4. Message</span>
+    <SectionCard title="4. Message">
+      <template #header-extra>
+        <UButton
+          icon="i-lucide-eye"
+          variant="subtle"
+          size="xs"
+          @click="previewOpen = true"
+        >
+          Preview
+        </UButton>
       </template>
       <div class="flex flex-col gap-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -758,13 +871,10 @@ const activeTab = ref('text')
           </p>
         </div>
       </div>
-    </UCard>
+    </SectionCard>
 
     <!-- Test send -->
-    <UCard>
-      <template #header>
-        <span class="font-medium">5. Test send</span>
-      </template>
+    <SectionCard title="5. Test send">
       <div class="flex flex-col gap-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <UFormField label="Send test using credential">
@@ -801,14 +911,79 @@ const activeTab = ref('text')
           :description="testResult.message"
         />
       </div>
-    </UCard>
+    </SectionCard>
 
     <!-- Campaign controls -->
-    <UCard>
-      <template #header>
-        <span class="font-medium">6. Campaign</span>
-      </template>
+    <SectionCard title="6. Campaign">
       <div class="flex flex-col gap-4">
+        <div class="flex flex-col gap-3 pb-2 border-b border-default">
+          <UFormField
+            label="Send via"
+            hint="MTA Server relays through your own installed PowerMTA instead of connecting directly to the sender list's SMTP host"
+          >
+            <URadioGroup
+              v-model="form.sendVia"
+              orientation="horizontal"
+              :disabled="!editable"
+              :items="[{ label: 'SMTP (sender list)', value: 'smtp' }, { label: 'MTA Server', value: 'mta' }]"
+            />
+          </UFormField>
+
+          <template v-if="form.sendVia === 'mta'">
+            <UFormField
+              label="MTA Server"
+              class="max-w-sm"
+            >
+              <USelectMenu
+                :model-value="form.mtaServerId ?? undefined"
+                :items="mtaServerOptions"
+                value-key="value"
+                :disabled="!editable"
+                class="w-full"
+                placeholder="Select an installed MTA server"
+                @update:model-value="(v) => { form.mtaServerId = v ?? null; myIp = null }"
+              />
+              <p
+                v-if="mtaServerOptions.length === 0"
+                class="text-xs text-muted mt-1.5"
+              >
+                No installed MTA servers yet. <NuxtLink to="/mta-servers" class="text-primary hover:underline">Set one up</NuxtLink> first.
+              </p>
+            </UFormField>
+
+            <UAlert
+              v-if="selectedMtaServer && !checkingTrust && !relayIpTrusted"
+              icon="i-lucide-shield-alert"
+              color="warning"
+              variant="subtle"
+              :title="`This app's IP (${myIp}) isn't trusted by ${selectedMtaServer.name} yet`"
+              description="Sends will be rejected until it's added to the server's trusted-relay list."
+            >
+              <template #actions>
+                <UButton
+                  size="xs"
+                  color="warning"
+                  :loading="addingTrustedIp"
+                  @click="addTrustedIp"
+                >
+                  Add trusted IP
+                </UButton>
+              </template>
+            </UAlert>
+
+            <div
+              v-if="selectedMtaServer"
+              class="rounded-md border border-default overflow-hidden"
+            >
+              <iframe
+                :src="mtaMonitorUrl"
+                class="w-full h-64"
+                title="PMTA monitor"
+              />
+            </div>
+          </template>
+        </div>
+
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
           <UFormField
             label="Skip first N"
@@ -957,13 +1132,10 @@ const activeTab = ref('text')
           </p>
         </div>
       </div>
-    </UCard>
+    </SectionCard>
 
     <!-- Past runs -->
-    <UCard>
-      <template #header>
-        <span class="font-medium">Past runs</span>
-      </template>
+    <SectionCard title="Past runs">
       <div
         v-if="runs?.runs.length"
         class="overflow-x-auto"
@@ -1031,7 +1203,7 @@ const activeTab = ref('text')
                 </UBadge>
               </td>
               <td class="py-2 pr-4 whitespace-nowrap text-muted">
-                {{ r.listName || '—' }} / {{ r.senderListName || '—' }}
+                {{ r.listName || '—' }} / {{ r.mtaServerName ? `MTA: ${r.mtaServerName}` : (r.senderListName || '—') }}
               </td>
               <td class="py-2 pr-4 text-right">
                 {{ r.skipEmails }}
@@ -1067,13 +1239,10 @@ const activeTab = ref('text')
       >
         No runs yet — start the campaign to begin the first one.
       </p>
-    </UCard>
+    </SectionCard>
 
     <!-- Monitor -->
-    <UCard>
-      <template #header>
-        <span class="font-medium">Inbox monitor</span>
-      </template>
+    <SectionCard title="Inbox monitor">
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <UFormField
           label="Monitor email"
@@ -1096,6 +1265,48 @@ const activeTab = ref('text')
           />
         </UFormField>
       </div>
-    </UCard>
+    </SectionCard>
+
+    <!-- Message preview modal -->
+    <UModal
+      v-model:open="previewOpen"
+      title="Message preview"
+      :description="previewSubject"
+      :ui="{ content: 'max-w-3xl' }"
+    >
+      <template #body>
+        <div class="flex flex-col gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <p class="text-sm text-muted">
+              Subject: <span class="font-medium text-default">{{ previewSubject }}</span>
+            </p>
+            <UTabs
+              v-if="activeTab === 'html'"
+              v-model="previewDevice"
+              :items="[{ label: 'Desktop', value: 'desktop', icon: 'i-lucide-monitor' }, { label: 'Mobile', value: 'mobile', icon: 'i-lucide-smartphone' }]"
+              size="xs"
+            />
+          </div>
+
+          <pre
+            v-if="activeTab === 'text'"
+            class="whitespace-pre-wrap font-mono text-sm max-h-[500px] overflow-y-auto rounded-md border border-default bg-elevated/50 p-3"
+          >{{ previewText }}</pre>
+
+          <div
+            v-else
+            class="flex justify-center rounded-md border border-default bg-elevated/50 p-3"
+          >
+            <iframe
+              :srcdoc="previewHtml"
+              sandbox=""
+              class="bg-white rounded border border-default transition-all"
+              :class="previewDevice === 'mobile' ? 'w-[390px]' : 'w-full'"
+              style="height: 500px"
+            />
+          </div>
+        </div>
+      </template>
+    </UModal>
   </div>
 </template>

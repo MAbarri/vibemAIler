@@ -201,6 +201,8 @@ model CampaignRun {
   listName       String?
   senderListId   Int?
   senderListName String?
+  mtaServerId    Int?
+  mtaServerName  String?
 
   sentCount    Int     @default(0)
   failedCount  Int     @default(0)
@@ -342,6 +344,13 @@ model MtaServer {
   status       String    @default("pending")
   installLog   String    @default("") @db.Text
   installedAt  DateTime?
+
+  // Newline-separated list of IPs/CIDRs allowed to relay mail through this
+  // PMTA instance without auth (in addition to 127.0.0.1, which is always
+  // implicitly trusted regardless of this list — see pmta_sources.conf).
+  // Managed either directly, or via the Campaign editor's "Add trusted IP"
+  // fix-flow when sending through this server from an untrusted app IP.
+  trustedRelayIps String @default("") @db.Text
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

@@ -11,6 +11,7 @@ interface MtaServerData {
   installedAt: string | null
   createdAt: string
   updatedAt: string
+  trustedRelayIps: string
 }
 
 const route = useRoute()
@@ -173,6 +174,34 @@ watch(() => server.value?.status, (status) => {
   else stopMonitorAutoReload()
 }, { immediate: true })
 
+// ---------- Trusted relay IPs ----------
+// IPs/CIDRs allowed to relay mail through this PMTA without auth (besides
+// 127.0.0.1, always implicitly trusted) — see MtaServer.trustedRelayIps and
+// server/utils/mtaServerInstall.ts. Applying a new one re-renders + uploads
+// pmta_sources.conf and restarts pmta live (no full reinstall needed); the
+// Campaign editor's "Add trusted IP" fix-flow uses the same endpoint.
+const trustedIpList = computed(() => (server.value?.trustedRelayIps || '')
+  .split(/[\n,]/)
+  .map(s => s.trim())
+  .filter(Boolean))
+
+const newTrustedIp = ref('')
+const addingTrustedIp = ref(false)
+async function addTrustedIp() {
+  const ip = newTrustedIp.value.trim()
+  if (!ip) return
+  addingTrustedIp.value = true
+  try {
+    await $fetch(`/api/mta-servers/${id.value}/trusted-ips`, { method: 'POST', body: { ip } })
+    newTrustedIp.value = ''
+    toast.add({ title: `Trusted ${ip} — pmta restarted`, color: 'success' })
+    await refresh()
+  } catch (err: any) {
+    toast.add({ title: 'Failed to add trusted IP', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    addingTrustedIp.value = false
+  }
+}
 </script>
 
 <template>
@@ -304,6 +333,54 @@ watch(() => server.value?.status, (status) => {
           >
             {{ testResult.message }}
           </span>
+        </div>
+      </div>
+    </UCard>
+
+    <UCard v-if="server.status === 'installed'">
+      <template #header>
+        <span class="font-medium">Trusted relay IPs</span>
+      </template>
+      <div class="flex flex-col gap-3">
+        <p class="text-sm text-muted">
+          IPs/CIDRs allowed to relay mail through this PMTA without SMTP auth — used when a
+          Campaign sends "via MTA Server" instead of a sender list's own SMTP host.
+          <span class="font-mono">127.0.0.1</span> is always trusted regardless of this list.
+        </p>
+        <div
+          v-if="trustedIpList.length"
+          class="flex flex-wrap gap-2"
+        >
+          <UBadge
+            v-for="ip in trustedIpList"
+            :key="ip"
+            color="neutral"
+            variant="subtle"
+            class="font-mono"
+          >
+            {{ ip }}
+          </UBadge>
+        </div>
+        <p
+          v-else
+          class="text-sm text-muted"
+        >
+          No additional trusted IPs yet.
+        </p>
+        <div class="flex items-center gap-2 max-w-sm">
+          <UInput
+            v-model="newTrustedIp"
+            placeholder="e.g. 203.0.113.10"
+            class="w-full font-mono"
+            @keyup.enter="addTrustedIp"
+          />
+          <UButton
+            :loading="addingTrustedIp"
+            :disabled="!newTrustedIp.trim()"
+            @click="addTrustedIp"
+          >
+            Add
+          </UButton>
         </div>
       </div>
     </UCard>

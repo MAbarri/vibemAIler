@@ -5,6 +5,12 @@ import { applyTracking } from './tracking'
 
 export type RecipientFilter = 'all' | 'excludeUnsubscribed' | 'openersOnly' | 'clickersOnly'
 
+// PMTA's bundled smtp-listener (see server/assets/pmta/configs/parameters/pmta_smtp_listener.conf)
+// — this app connects here unauthenticated, relying on its own IP being on
+// the target MtaServer's trustedRelayIps list (see mtaServerInstall.ts)
+// rather than SMTP AUTH.
+const MTA_RELAY_PORT = 2525
+
 export interface CampaignSettings {
   listId: number | null
   senderListId: number | null
@@ -31,6 +37,12 @@ export interface CampaignSettings {
   linkDomainId?: number | null
   offerLinkSlug?: string
   offerLinkUrl?: string
+  // 'mta' relays through an installed MtaServer (PowerMTA) instead of
+  // connecting directly to the sender list's own SMTP host — the sender
+  // list/credentials are still used for From-identity rotation/pacing (see
+  // resolveCredentials), only the actual SMTP connection+auth changes.
+  sendVia?: 'smtp' | 'mta'
+  mtaServerId?: number | null
 }
 
 interface EngineCredential {
@@ -48,7 +60,7 @@ interface EngineProxy {
 interface EngineState {
   recipients: string[]
   credentials: EngineCredential[]
-  smtp: { host: string, port: number, secure: boolean }
+  smtp: { host: string, port: number, secure: boolean, noAuth?: boolean }
   proxies: EngineProxy[]
   credentialQuota: Record<string, number>
   rrPointer: number
@@ -131,7 +143,15 @@ async function resolveCredentials(settings: CampaignSettings): Promise<EngineCre
   return rows.map(r => ({ id: r.id, email: r.email, pass: r.password, displayName: r.displayName }))
 }
 
-async function resolveSmtp(settings: CampaignSettings): Promise<{ host: string, port: number, secure: boolean }> {
+async function resolveSmtp(settings: CampaignSettings): Promise<{ host: string, port: number, secure: boolean, noAuth?: boolean }> {
+  if (settings.sendVia === 'mta') {
+    if (!settings.mtaServerId) throw new Error('No MTA server selected for this campaign')
+    const mtaServer = await prisma.mtaServer.findUnique({ where: { id: settings.mtaServerId } })
+    if (!mtaServer) throw new Error('Selected MTA server no longer exists')
+    if (mtaServer.status !== 'installed') throw new Error('Selected MTA server is not installed (PMTA isn\'t running on it yet)')
+    // No SMTP AUTH — PMTA trusts this app's IP instead (MtaServer.trustedRelayIps).
+    return { host: mtaServer.host, port: MTA_RELAY_PORT, secure: false, noAuth: true }
+  }
   if (!settings.senderListId) throw new Error('No sender list selected for this campaign')
   const senderList = await prisma.senderList.findUnique({ where: { id: settings.senderListId } })
   if (!senderList) throw new Error('Selected sender list no longer exists')
@@ -139,6 +159,11 @@ async function resolveSmtp(settings: CampaignSettings): Promise<{ host: string, 
 }
 
 async function resolveProxies(settings: CampaignSettings): Promise<EngineProxy[]> {
+  // Proxies rotate the *outbound connection's* source IP for direct-SMTP
+  // sends — meaningless once mail is instead relayed through an MTA
+  // server's own VPS IP, so they're ignored (and disabled in the editor UI)
+  // in that mode.
+  if (settings.sendVia === 'mta') return []
   const ids = settings.proxyIds || []
   if (ids.length === 0) return []
   const rows = await prisma.proxy.findMany({ where: { id: { in: ids } } })
@@ -454,6 +479,12 @@ async function runLoop(campaignId: number, settings: CampaignSettings, state: En
   }
 }
 
+async function resolveMtaServerName(settings: CampaignSettings): Promise<string | null> {
+  if (settings.sendVia !== 'mta' || !settings.mtaServerId) return null
+  const mtaServer = await prisma.mtaServer.findUnique({ where: { id: settings.mtaServerId }, select: { name: true } })
+  return mtaServer?.name ?? null
+}
+
 export async function startCampaign(campaignId: number) {
   const campaign = await prisma.campaign.findUnique({
     where: { id: campaignId },
@@ -469,6 +500,7 @@ export async function startCampaign(campaignId: number) {
   const credentials = await resolveCredentials(settings)
   const smtp = await resolveSmtp(settings)
   const proxies = await resolveProxies(settings)
+  const mtaServerName = await resolveMtaServerName(settings)
 
   const run = await prisma.campaignRun.create({
     data: {
@@ -480,6 +512,8 @@ export async function startCampaign(campaignId: number) {
       listName: campaign.list?.name ?? null,
       senderListId: settings.senderListId ?? null,
       senderListName: campaign.senderList?.name ?? null,
+      mtaServerId: settings.sendVia === 'mta' ? (settings.mtaServerId ?? null) : null,
+      mtaServerName,
       total: recipients.length
     }
   })

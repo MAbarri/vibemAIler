@@ -44,6 +44,36 @@ function sanitizeVmtaName(name: string): string {
   return cleaned || 'vmta'
 }
 
+/** Parses MtaServer.trustedRelayIps ("one IP/CIDR per line", commas also
+ * tolerated) into a deduplicated list, excluding 127.0.0.1 since that's
+ * always separately/implicitly trusted in pmta_sources.conf regardless of
+ * this list. */
+export function parseTrustedRelayIps(raw: string): string[] {
+  const items = raw
+    .split(/[\n,]/)
+    .map(s => s.trim())
+    .filter(s => s.length > 0 && s !== '127.0.0.1')
+  return Array.from(new Set(items))
+}
+
+/** Renders the extra <source IP> ... </source> blocks appended into
+ * pmta_sources.conf for each additionally-trusted IP/CIDR — same shape as
+ * the bundled 127.0.0.1 block (always-allow-relaying, since these are
+ * meant for trusted app servers relaying campaign mail, not just anyone
+ * connecting). */
+function renderExtraSourceBlocks(ips: string[]): string {
+  return ips.map(ip => `<source ${ip}>
+    always-allow-relaying yes
+    process-x-virtual-mta yes
+    max-message-size unlimited
+    smtp-service yes
+    allow-mailmerge yes
+    log-connections yes
+    log-commands yes
+    log-data yes
+</source>`).join('\n\n')
+}
+
 /**
  * Self-heals CentOS/CentOS Stream repo files that still point at
  * mirrorlist.centos.org (shut down once each release went EOL — CentOS
@@ -254,6 +284,16 @@ async function runInstall(serverId: number, controller: InstallController) {
           host: 'http-access 0/0 monitor'
         })
       }
+      if (file === 'pmta_sources.conf') {
+        // Additional trusted app-server IPs (beyond the bundled 127.0.0.1
+        // block) allowed to relay mail through this PMTA without auth — see
+        // MtaServer.trustedRelayIps / applyTrustedRelayIps() below. Persisted
+        // in the DB so a later reinstall picks up whatever's been trusted
+        // since, without needing to redo this by hand.
+        content = renderTemplate(content, {
+          extra_sources: renderExtraSourceBlocks(parseTrustedRelayIps(server.trustedRelayIps))
+        })
+      }
       const localPath = join(tmpDir, file)
       await writeFile(localPath, content, 'utf8')
       await ssh.putFile(localPath, `/etc/pmta/parameters/${file}`)
@@ -325,5 +365,56 @@ async function runInstall(serverId: number, controller: InstallController) {
     ssh.dispose()
     if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
     unregisterInstall(serverId)
+  }
+}
+
+/**
+ * Lightweight counterpart to the full install above: adds an IP/CIDR to
+ * this server's trusted-relay list, then re-renders + re-uploads just
+ * pmta_sources.conf and restarts the pmta service (no rpm/dependency work,
+ * a few seconds) — used by the Campaign editor's "Add trusted IP" fix-flow
+ * when this app's outbound IP isn't yet allowed to relay through a given
+ * MTA server. The updated list is persisted first, so a later full
+ * reinstall (runInstall above) also picks it up automatically.
+ */
+export async function addTrustedRelayIp(serverId: number, ip: string) {
+  if (isInstalling(serverId)) throw new Error('An install is already in progress for this server')
+
+  const server = await prisma.mtaServer.findUnique({ where: { id: serverId } })
+  if (!server) throw new Error('Server not found')
+  if (server.status !== 'installed') throw new Error('Server must be installed before trusted IPs can be applied')
+
+  const current = parseTrustedRelayIps(server.trustedRelayIps)
+  if (!current.includes(ip)) current.push(ip)
+  const trustedRelayIps = current.join('\n')
+
+  const ssh = new NodeSSH()
+  let tmpDir: string | undefined
+  try {
+    const password = decryptSecret(server.sshPassword)
+    await ssh.connect({ host: server.host, port: server.sshPort, username: server.sshUser, password, readyTimeout: 20000 })
+
+    tmpDir = await mkdtemp(join(tmpdir(), 'pmta-trusted-ips-'))
+    const raw = await readFile(join(ASSETS_DIR, 'configs', 'parameters', 'pmta_sources.conf'), 'utf8')
+    const content = renderTemplate(raw, { extra_sources: renderExtraSourceBlocks(current) })
+    const localPath = join(tmpDir, 'pmta_sources.conf')
+    await writeFile(localPath, content, 'utf8')
+    await ssh.putFile(localPath, '/etc/pmta/parameters/pmta_sources.conf')
+
+    const restart = await ssh.execCommand('systemctl restart pmta')
+    if (restart.code !== 0) {
+      throw new Error(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}`)
+    }
+
+    await prisma.mtaServer.update({
+      where: { id: serverId },
+      data: {
+        trustedRelayIps,
+        installLog: `${server.installLog}\nAdded trusted relay IP ${ip} and restarted pmta.`
+      }
+    })
+  } finally {
+    ssh.dispose()
+    if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
 }
