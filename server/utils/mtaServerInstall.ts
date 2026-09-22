@@ -166,12 +166,19 @@ function resolveRelayCreds(vmta: VmtaRow): { host: string, port: number, usernam
       // it with a clear reason. STARTTLS (587) Sender Lists work fine.
       return { error: 'linked sender list uses implicit TLS (smtpSecure) — not supported for MTA relay yet, only STARTTLS' }
     }
-    return { host: cred.senderList.smtpHost, port: cred.senderList.smtpPort, username: cred.email, password: cred.password }
+    // Gmail App Passwords are always displayed/copy-pasted with spaces
+    // ("xxxx xxxx xxxx xxxx") for readability, but the actual credential
+    // value has no spaces in it — sending it verbatim gets rejected by
+    // Google with "535 5.7.8 Username and Password not accepted" (verified
+    // live). Stripping all whitespace here is safe for every other
+    // provider too, since real SMTP passwords never legitimately contain
+    // spaces.
+    return { host: cred.senderList.smtpHost, port: cred.senderList.smtpPort, username: cred.email, password: cred.password.replace(/\s+/g, '') }
   }
   if (!vmta.relayHost || !vmta.relayPort || !vmta.relayUsername || !vmta.relayPassword) {
     return { error: 'missing relay host/port/username/password' }
   }
-  return { host: vmta.relayHost, port: vmta.relayPort, username: vmta.relayUsername, password: decryptSecret(vmta.relayPassword) }
+  return { host: vmta.relayHost, port: vmta.relayPort, username: vmta.relayUsername, password: decryptSecret(vmta.relayPassword).replace(/\s+/g, '') }
 }
 
 /** Builds a single named <virtual-mta> block for one MtaVmta row.
