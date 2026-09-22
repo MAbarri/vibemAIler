@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import net from 'node:net'
@@ -39,6 +39,19 @@ function renderTemplate(content: string, vars: Record<string, string>): string {
     out = out.split(`$p_${key}`).join(value)
   }
   return out
+}
+
+/** PMTA config directive string values must be double-quoted if they
+ * contain any whitespace, with embedded `"` escaped as `\"` (confirmed in
+ * PMTA's own admin guide + its own parser error message, "missing
+ * quotes?"). Without this, a single credential containing a space (e.g. a
+ * Gmail App Password, which Google always formats as "xxxx xxxx xxxx
+ * xxxx") breaks the *entire* config parse and takes down all of pmta.service
+ * — not just the one bad vmta — since every vmta file is <include>d from a
+ * single top-level config. Always quoting (not just when whitespace is
+ * detected) is simplest and always valid either way. */
+function pmtaQuote(value: string): string {
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 }
 
 export function sanitizeVmtaName(name: string): string {
@@ -194,8 +207,8 @@ function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, us
     lines.push(
       '    <domain *>',
       '        use-unencrypted-plain-auth yes',
-      `        auth-username ${creds.username}`,
-      `        auth-password ${creds.password}`,
+      `        auth-username ${pmtaQuote(creds.username)}`,
+      `        auth-password ${pmtaQuote(creds.password)}`,
       `        route 127.0.0.1:${creds.localPort}`,
       '    </domain>',
       '</virtual-mta>'
@@ -205,7 +218,7 @@ function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, us
 
   return [
     `<virtual-mta ${vmta.name}>`,
-    `    smtp-source-host ${vmta.sourceIp} ${vmta.heloDomain}`,
+    `    smtp-source-host ${vmta.sourceIp} ${pmtaQuote(vmta.heloDomain ?? '')}`,
     '</virtual-mta>'
   ].join('\n')
 }
@@ -518,12 +531,15 @@ async function runInstall(serverId: number, controller: InstallController) {
     try {
       await run(ssh, 'systemctl restart pmta pmtahttp', appendLog)
     } catch (err) {
-      // Capture the actual failure reason up front (journalctl/status)
-      // instead of just "exit code 1" — PMTA's own startup error (e.g. a
-      // missing directory, bad config directive) is what's actually useful
-      // here, and otherwise means another manual SSH round-trip to see it.
+      // Capture the actual failure reason up front (journalctl/status, plus
+      // PMTA's own startup error) instead of just "exit code 1" — PMTA logs
+      // config parse errors (missing directory, bad directive, unquoted
+      // value with spaces, ...) only to stdout on startup, not to its log
+      // file or journalctl, so we run it directly (briefly, in foreground —
+      // safe here since the failed systemctl start means nothing is bound
+      // to its ports right now) to get the actual message.
       const diagnostics = await ssh.execCommand(
-        'journalctl -u pmta -u pmtahttp -n 40 --no-pager; echo ---; systemctl status pmta.service pmtahttp.service --no-pager -l'
+        'journalctl -u pmta -u pmtahttp -n 40 --no-pager; echo ---; systemctl status pmta.service pmtahttp.service --no-pager -l; echo ---; timeout 3 /usr/sbin/pmtad --debug 2>&1'
       )
       await appendLog(diagnostics.stdout.trim() || diagnostics.stderr.trim())
       throw err
@@ -587,7 +603,9 @@ export async function addTrustedRelayIp(serverId: number, ip: string) {
 
     const restart = await ssh.execCommand('systemctl restart pmta')
     if (restart.code !== 0) {
-      throw new Error(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}`)
+      const debug = await ssh.execCommand('timeout 3 /usr/sbin/pmtad --debug 2>&1')
+      const reason = debug.stdout.trim() || debug.stderr.trim()
+      throw new Error(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}${reason ? `\n${reason}` : ''}`)
     }
 
     await prisma.mtaServer.update({
@@ -658,6 +676,12 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
     }
 
     tmpDir = await mkdtemp(join(tmpdir(), 'pmta-vmtas-'))
+    // Vmta conf files render into their own subdirectory — stunnel.conf
+    // (written directly into tmpDir below) must NOT end up in here, since
+    // the whole directory gets bulk-uploaded via putDirectory() straight
+    // into /etc/pmta/vmtas further down.
+    const vmtaFilesDir = join(tmpDir, 'vmtas')
+    await mkdir(vmtaFilesDir)
 
     // First pass: resolve every relay vmta's creds so we know the full set
     // of distinct upstream (host, port) targets that need a local stunnel
@@ -713,7 +737,7 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
           result.skipped++
           continue
         }
-        await writeFile(join(tmpDir, `${vmta.name}.conf`), renderVmtaBlock(vmta), 'utf8')
+        await writeFile(join(vmtaFilesDir, `${vmta.name}.conf`), renderVmtaBlock(vmta), 'utf8')
         currentNames.add(vmta.name)
         continue
       }
@@ -726,7 +750,7 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
         continue
       }
       const localPort = localPortByTarget.get(targetKey(creds.host, creds.port))!
-      await writeFile(join(tmpDir, `${vmta.name}.conf`), renderVmtaBlock(vmta, { ...creds, localPort }), 'utf8')
+      await writeFile(join(vmtaFilesDir, `${vmta.name}.conf`), renderVmtaBlock(vmta, { ...creds, localPort }), 'utf8')
       currentNames.add(vmta.name)
     }
 
@@ -749,7 +773,7 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
     // sequential ssh.putFile in a loop doesn't scale to servers with
     // thousands of relay VMTAs (one round-trip each is far too slow, and a
     // single failure used to abort the whole batch silently).
-    await ssh.putDirectory(tmpDir, '/etc/pmta/vmtas', {
+    await ssh.putDirectory(vmtaFilesDir, '/etc/pmta/vmtas', {
       recursive: false,
       concurrency: 10,
       tick: (localFile, remoteFile, error) => {
@@ -768,7 +792,16 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
     if (!opts?.skipRestart) {
       const restart = await ssh.execCommand('systemctl restart pmta')
       if (restart.code !== 0) {
-        throw new Error(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}`)
+        // PMTA logs config parse errors (e.g. a bad vmta file — missing
+        // quotes around a value with spaces, an invalid directive, ...)
+        // only to stdout on startup, not to its log file or journalctl.
+        // Since the failed restart means nothing is bound to its ports
+        // right now, running it directly (briefly, in foreground) is safe
+        // and surfaces the actual reason instead of a generic systemd
+        // "exit code 1, see journalctl" message.
+        const debug = await ssh.execCommand('timeout 3 /usr/sbin/pmtad --debug 2>&1')
+        const reason = debug.stdout.trim() || debug.stderr.trim()
+        throw new Error(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}${reason ? `\n${reason}` : ''}`)
       }
       await log('pmta restarted.')
 
