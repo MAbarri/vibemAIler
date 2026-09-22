@@ -205,6 +205,20 @@ async function restartPmtaHttp() {
   }
 }
 
+const clearingQueue = ref(false)
+async function clearQueue() {
+  clearingQueue.value = true
+  try {
+    await $fetch(`/api/mta-servers/${id.value}/clear-queue`, { method: 'POST' })
+    toast.add({ title: 'Queue cleared', color: 'success' })
+    monitorReloadKey.value++
+  } catch (err: any) {
+    toast.add({ title: 'Failed to clear queue', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    clearingQueue.value = false
+  }
+}
+
 watch(() => server.value?.status, (status) => {
   if (status === 'installed') startMonitorAutoReload()
   else stopMonitorAutoReload()
@@ -862,6 +876,16 @@ async function checkPtr(vmta: MtaVmtaData) {
               @click="restartPmtaHttp"
             >
               Restart Monitor
+            </UButton>
+            <UButton
+              icon="i-lucide-trash-2"
+              variant="soft"
+              color="error"
+              size="xs"
+              :loading="clearingQueue"
+              @click="clearQueue"
+            >
+              Clear Queue
             </UButton>
             <a
               :href="pmtaBaseUrl"

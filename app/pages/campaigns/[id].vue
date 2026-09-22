@@ -596,6 +596,21 @@ async function restartPmtaHttp() {
   }
 }
 
+const clearingQueue = ref(false)
+async function clearQueue() {
+  if (!form.mtaServerId) return
+  clearingQueue.value = true
+  try {
+    await $fetch(`/api/mta-servers/${form.mtaServerId}/clear-queue`, { method: 'POST' })
+    toast.add({ title: 'Queue cleared', color: 'success' })
+    mtaMonitorRefreshCounter.value++
+  } catch (err: any) {
+    toast.add({ title: 'Failed to clear queue', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    clearingQueue.value = false
+  }
+}
+
 const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form.mtaServerId}/proxy/?_=${mtaMonitorRefreshCounter.value}` : '')
 </script>
 
@@ -1119,6 +1134,16 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
                   @click="restartPmtaHttp"
                 >
                   Restart Monitor
+                </UButton>
+                <UButton
+                  icon="i-lucide-trash-2"
+                  variant="soft"
+                  color="error"
+                  size="xs"
+                  :loading="clearingQueue"
+                  @click="clearQueue"
+                >
+                  Clear Queue
                 </UButton>
               </div>
               <div class="rounded-md border border-default overflow-hidden">
