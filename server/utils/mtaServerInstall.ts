@@ -185,6 +185,12 @@ function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, us
       `        route ${creds.host}:${creds.port}`,
       '        use-starttls yes',
       '        require-starttls yes',
+      // Force a modern minimum TLS version for the STARTTLS handshake —
+      // without this, PMTA's default (an old auto-negotiating SSLv23
+      // client method) gets rejected outright ("tlsv1 alert protocol
+      // version") by mail servers (e.g. Seznam) that no longer accept
+      // legacy SSL/TLS negotiation attempts.
+      '        tls-protocols TLSv1.2',
       '    </domain>',
       '</virtual-mta>'
     )
