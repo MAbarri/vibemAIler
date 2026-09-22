@@ -399,10 +399,19 @@ model MtaVmta {
   // AES-encrypted at rest, like MtaServer.sshPassword.
   relayPassword String?
 
+  // Set when this relay row was auto-created (or manually picked) from a
+  // known provider preset — see shared/utils/mtaVmtaPresets.ts. Used to
+  // detect "does this server already have its default Gmail/Seznam relay
+  // row" without guessing from the label text, and to prefill the Provider
+  // dropdown when editing.
+  presetKey String?
+
   // Set on rows auto-created by the migration that backfilled existing
   // installed servers (see 20260922_add_mta_vmtas) — their sourceIp came
   // from MtaServer.host, which may not actually be a literal IP (the bug
-  // that started all this). Cleared once the admin confirms/fixes the row.
+  // that started all this). Also set on preset relay rows auto-created at
+  // install time, until credentials are filled in. Cleared once the admin
+  // confirms/fixes the row.
   needsReview Boolean @default(false)
 
   createdAt DateTime @default(now())

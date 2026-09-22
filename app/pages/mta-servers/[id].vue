@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { MTA_VMTA_RELAY_PRESETS, findMtaVmtaPreset } from '#shared/utils/mtaVmtaPresets'
+
 interface MtaServerData {
   id: number
   name: string
@@ -221,6 +223,7 @@ interface MtaVmtaData {
   relayPort: number | null
   relayUsername: string | null
   hasRelayPassword: boolean
+  presetKey: string | null
   needsReview: boolean
 }
 
@@ -232,6 +235,7 @@ const vmtaSaving = ref(false)
 const vmtaForm = reactive({
   label: '',
   type: 'direct' as 'direct' | 'relay',
+  presetKey: '',
   sourceIp: '',
   heloDomain: '',
   relayHost: '',
@@ -240,10 +244,26 @@ const vmtaForm = reactive({
   relayPassword: ''
 })
 
+const providerOptions = computed(() => [
+  ...MTA_VMTA_RELAY_PRESETS.map(p => ({ label: p.label, value: p.key })),
+  { label: 'Custom', value: '' }
+])
+
+function applyPreset(key: string) {
+  vmtaForm.presetKey = key
+  const preset = findMtaVmtaPreset(key)
+  if (preset) {
+    vmtaForm.relayHost = preset.host
+    vmtaForm.relayPort = preset.port
+    if (!vmtaForm.label) vmtaForm.label = preset.label
+  }
+}
+
 function openCreateVmta() {
   editingVmta.value = null
   vmtaForm.label = ''
   vmtaForm.type = 'direct'
+  vmtaForm.presetKey = ''
   vmtaForm.sourceIp = ''
   vmtaForm.heloDomain = ''
   vmtaForm.relayHost = ''
@@ -257,6 +277,7 @@ function openEditVmta(vmta: MtaVmtaData) {
   editingVmta.value = vmta
   vmtaForm.label = vmta.label || ''
   vmtaForm.type = vmta.type
+  vmtaForm.presetKey = vmta.presetKey || ''
   vmtaForm.sourceIp = vmta.sourceIp || ''
   vmtaForm.heloDomain = vmta.heloDomain || ''
   vmtaForm.relayHost = vmta.relayHost || ''
@@ -277,6 +298,7 @@ async function saveVmta() {
       body.relayHost = vmtaForm.relayHost
       body.relayPort = vmtaForm.relayPort
       body.relayUsername = vmtaForm.relayUsername
+      body.presetKey = vmtaForm.presetKey || null
       if (vmtaForm.relayPassword.trim()) body.relayPassword = vmtaForm.relayPassword
     }
 
@@ -761,6 +783,18 @@ async function checkPtr(vmta: MtaVmtaData) {
             </UFormField>
           </template>
           <template v-else>
+            <UFormField
+              label="Provider"
+              hint="Auto-fills the host/port for a known provider — you still supply your own username/app-password"
+            >
+              <USelectMenu
+                :model-value="vmtaForm.presetKey"
+                :items="providerOptions"
+                value-key="value"
+                class="w-full"
+                @update:model-value="(v) => applyPreset(v || '')"
+              />
+            </UFormField>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <UFormField label="Relay host">
                 <UInput

@@ -8,6 +8,7 @@ export default defineEventHandler(async (event) => {
   const body = await readBody<{
     label?: string
     type?: string
+    presetKey?: string
     sourceIp?: string
     heloDomain?: string
     relayHost?: string
@@ -22,6 +23,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const data: Record<string, unknown> = { mtaServerId, type, label: body.label?.trim() || null }
+  if (type === 'relay' && body.presetKey) data.presetKey = body.presetKey
 
   if (type === 'direct') {
     const sourceIp = body.sourceIp?.trim()

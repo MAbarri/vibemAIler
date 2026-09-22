@@ -11,6 +11,7 @@ export default defineEventHandler(async (event) => {
 
   const body = await readBody<{
     label?: string
+    presetKey?: string | null
     sourceIp?: string
     heloDomain?: string
     relayHost?: string
@@ -21,6 +22,7 @@ export default defineEventHandler(async (event) => {
 
   const data: Record<string, unknown> = {}
   if (body.label !== undefined) data.label = body.label.trim() || null
+  if (body.presetKey !== undefined) data.presetKey = body.presetKey || null
 
   if (existing.type === 'direct') {
     if (body.sourceIp !== undefined) {
@@ -53,6 +55,16 @@ export default defineEventHandler(async (event) => {
     // Only overwrite the stored password if a new one was actually typed in.
     if (body.relayPassword) data.relayPassword = encryptSecret(body.relayPassword)
     if (body.sourceIp !== undefined) data.sourceIp = body.sourceIp.trim() || null
+
+    // Clear "needs review" once this row actually has everything it needs
+    // to go live — mainly relevant for the empty Gmail/Seznam placeholders
+    // auto-created at install time (host/port prefilled, but no
+    // credentials yet until the admin edits them in here).
+    const finalHost = (data.relayHost as string | undefined) ?? existing.relayHost
+    const finalPort = (data.relayPort as number | undefined) ?? existing.relayPort
+    const finalUsername = (data.relayUsername as string | undefined) ?? existing.relayUsername
+    const finalHasPassword = !!data.relayPassword || !!existing.relayPassword
+    if (finalHost && finalPort && finalUsername && finalHasPassword) data.needsReview = false
   }
 
   if (Object.keys(data).length === 0) {

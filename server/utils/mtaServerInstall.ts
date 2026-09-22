@@ -1,9 +1,11 @@
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import net from 'node:net'
 import { NodeSSH } from 'node-ssh'
 import { decryptSecret } from './crypto'
 import { registerInstall, unregisterInstall, isInstalling, getInstallController, type InstallController } from './activeInstalls'
+import { MTA_VMTA_RELAY_PRESETS, DEFAULT_AUTO_VMTA_PRESET_KEYS } from '#shared/utils/mtaVmtaPresets'
 
 // Bundled PMTA rpms + config templates, extracted from the original
 // iResponse tool's gm.zip (server/assets/pmta) — see that project's
@@ -58,6 +60,62 @@ export async function generateUniqueVmtaName(mtaServerId: number, seed: string, 
   let n = 2
   while (taken.has(`${base}-${n}`)) n++
   return `${base}-${n}`
+}
+
+/**
+ * Idempotently ensures every MTA server has a baseline set of VMTAs, called
+ * at the start of every install/reinstall:
+ *   - one "direct" VMTA, if none exists yet (sourceIp from host only when
+ *     it's already a literal IP — otherwise left blank + flagged for
+ *     review, same shape as the historical migration backfill)
+ *   - one empty "relay" placeholder per DEFAULT_AUTO_VMTA_PRESET_KEYS
+ *     (Gmail, Seznam), pre-filled with the known host/port but no
+ *     credentials yet — flagged needsReview until the admin fills those in
+ *
+ * Safe to call repeatedly (e.g. on every Reinstall) — only creates rows
+ * that don't already exist (detected via type for direct, presetKey for
+ * relay presets), never touches/duplicates anything the admin already
+ * configured.
+ */
+async function ensureDefaultVmtas(serverId: number, host: string, appendLog: LogFn) {
+  const existing = await prisma.mtaVmta.findMany({ where: { mtaServerId: serverId } })
+
+  if (!existing.some(v => v.type === 'direct')) {
+    const isLiteralIp = net.isIP(host) !== 0
+    const name = await generateUniqueVmtaName(serverId, 'direct')
+    await prisma.mtaVmta.create({
+      data: {
+        mtaServerId: serverId,
+        name,
+        label: 'Direct',
+        type: 'direct',
+        sourceIp: isLiteralIp ? host : null,
+        heloDomain: host,
+        needsReview: !isLiteralIp
+      }
+    })
+    await appendLog(`Created default "Direct" VMTA${isLiteralIp ? '' : ' (needs review — host is not a literal IP; set a real source IP once you know it)'}.`)
+  }
+
+  for (const key of DEFAULT_AUTO_VMTA_PRESET_KEYS) {
+    if (existing.some(v => v.presetKey === key)) continue
+    const preset = MTA_VMTA_RELAY_PRESETS.find(p => p.key === key)
+    if (!preset) continue
+    const name = await generateUniqueVmtaName(serverId, preset.label)
+    await prisma.mtaVmta.create({
+      data: {
+        mtaServerId: serverId,
+        name,
+        label: preset.label,
+        type: 'relay',
+        presetKey: key,
+        relayHost: preset.host,
+        relayPort: preset.port,
+        needsReview: true
+      }
+    })
+    await appendLog(`Created default "${preset.label}" relay VMTA (needs review — add your username/app-password on the server's page).`)
+  }
 }
 
 interface VmtaRow {
@@ -231,6 +289,11 @@ async function runInstall(serverId: number, controller: InstallController) {
   try {
     const server = await prisma.mtaServer.findUniqueOrThrow({ where: { id: serverId } })
     const password = decryptSecret(server.sshPassword)
+
+    // Make sure the baseline VMTAs (Direct + default relay presets) exist
+    // before we even connect — pure DB work, and applyVmtaConfigs() further
+    // down will pick up whatever's here once it renders/uploads everything.
+    await ensureDefaultVmtas(serverId, server.host, appendLog)
 
     await appendLog(`Connecting to ${server.host}:${server.sshPort} as ${server.sshUser}...`)
     await ssh.connect({
