@@ -565,6 +565,37 @@ watch(() => form.mtaServerId, (mtaServerId) => {
 onUnmounted(() => {
   if (mtaMonitorTimer) clearInterval(mtaMonitorTimer)
 })
+
+const restartingPmta = ref(false)
+async function restartPmta() {
+  if (!form.mtaServerId) return
+  restartingPmta.value = true
+  try {
+    await $fetch(`/api/mta-servers/${form.mtaServerId}/restart-pmta`, { method: 'POST' })
+    toast.add({ title: 'pmta restarted', color: 'success' })
+    mtaMonitorRefreshCounter.value++
+  } catch (err: any) {
+    toast.add({ title: 'Failed to restart pmta', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    restartingPmta.value = false
+  }
+}
+
+const restartingPmtaHttp = ref(false)
+async function restartPmtaHttp() {
+  if (!form.mtaServerId) return
+  restartingPmtaHttp.value = true
+  try {
+    await $fetch(`/api/mta-servers/${form.mtaServerId}/restart-pmtahttp`, { method: 'POST' })
+    toast.add({ title: 'pmtahttp restarted', color: 'success' })
+    mtaMonitorRefreshCounter.value++
+  } catch (err: any) {
+    toast.add({ title: 'Failed to restart pmtahttp', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    restartingPmtaHttp.value = false
+  }
+}
+
 const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form.mtaServerId}/proxy/?_=${mtaMonitorRefreshCounter.value}` : '')
 </script>
 
@@ -1057,13 +1088,46 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
 
             <div
               v-if="selectedMtaServer"
-              class="rounded-md border border-default overflow-hidden"
+              class="flex flex-col gap-2"
             >
-              <iframe
-                :src="mtaMonitorUrl"
-                class="w-full h-64"
-                title="PMTA monitor"
-              />
+              <div class="flex items-center gap-2">
+                <UButton
+                  icon="i-lucide-refresh-cw"
+                  variant="ghost"
+                  color="neutral"
+                  size="xs"
+                  @click="mtaMonitorRefreshCounter++"
+                >
+                  Refresh
+                </UButton>
+                <UButton
+                  icon="i-lucide-power"
+                  variant="soft"
+                  color="warning"
+                  size="xs"
+                  :loading="restartingPmta"
+                  @click="restartPmta"
+                >
+                  Restart PMTA
+                </UButton>
+                <UButton
+                  icon="i-lucide-power"
+                  variant="soft"
+                  color="neutral"
+                  size="xs"
+                  :loading="restartingPmtaHttp"
+                  @click="restartPmtaHttp"
+                >
+                  Restart Monitor
+                </UButton>
+              </div>
+              <div class="rounded-md border border-default overflow-hidden">
+                <iframe
+                  :src="mtaMonitorUrl"
+                  class="w-full h-64"
+                  title="PMTA monitor"
+                />
+              </div>
             </div>
           </template>
         </div>
