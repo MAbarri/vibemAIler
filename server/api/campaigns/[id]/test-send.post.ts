@@ -21,6 +21,15 @@ export default defineEventHandler(async (event) => {
   const senderList = await prisma.senderList.findUnique({ where: { id: settings.senderListId } })
   if (!senderList) throw createError({ statusCode: 400, statusMessage: 'Selected sender list no longer exists' })
 
+  const credentials = await prisma.senderCredential.findMany({
+    where: { senderListId: settings.senderListId, banned: false },
+    orderBy: { id: 'asc' }
+  })
+  if (credentials.length === 0) throw createError({ statusCode: 400, statusMessage: 'No active (non-banned) credentials in the selected sender list' })
+
+  const cred = body.credentialId ? credentials.find(c => c.id === body.credentialId) : credentials[0]
+  if (!cred) throw createError({ statusCode: 400, statusMessage: 'Invalid credentialId' })
+
   // The sender list/credentials are always used for the From-identity below
   // (name/address rotation), regardless of transport — only the actual SMTP
   // connection+auth changes when relaying through an MTA server instead of
@@ -34,9 +43,16 @@ export default defineEventHandler(async (event) => {
     if (mtaServer.status !== 'installed') throw createError({ statusCode: 400, statusMessage: 'Selected MTA server is not installed yet' })
     smtp = { host: mtaServer.host, port: MTA_RELAY_PORT, secure: false, noAuth: true }
 
-    if (!settings.mtaVmtaId) throw createError({ statusCode: 400, statusMessage: 'No sending identity (VMTA) selected' })
-    const vmta = await prisma.mtaVmta.findFirst({ where: { id: settings.mtaVmtaId, mtaServerId: settings.mtaServerId } })
-    if (!vmta) throw createError({ statusCode: 400, statusMessage: 'Selected sending identity no longer exists on this MTA server' })
+    // Each credential needs its own matching VMTA (one relay identity per
+    // mailbox — see resolveCredentials in campaignEngine.ts) rather than a
+    // single campaign-wide identity, since PMTA's vmta config is static.
+    const vmta = await prisma.mtaVmta.findFirst({ where: { mtaServerId: settings.mtaServerId, senderCredentialId: cred.id } })
+    if (!vmta) {
+      throw createError({
+        statusCode: 400,
+        statusMessage: `${cred.email} isn't configured as a VMTA on this MTA server yet — use "Sync VMTAs" in the campaign editor first.`
+      })
+    }
     mtaVmtaName = vmta.name
   } else {
     const proxyIds: number[] = settings.proxyIds || []
@@ -49,15 +65,6 @@ export default defineEventHandler(async (event) => {
     }
     smtp = { host: senderList.smtpHost, port: senderList.smtpPort, secure: senderList.smtpSecure, proxy: proxyUrl }
   }
-
-  const credentials = await prisma.senderCredential.findMany({
-    where: { senderListId: settings.senderListId, banned: false },
-    orderBy: { id: 'asc' }
-  })
-  if (credentials.length === 0) throw createError({ statusCode: 400, statusMessage: 'No active (non-banned) credentials in the selected sender list' })
-
-  const cred = body.credentialId ? credentials.find(c => c.id === body.credentialId) : credentials[0]
-  if (!cred) throw createError({ statusCode: 400, statusMessage: 'Invalid credentialId' })
 
   const fromEmail = settings.fromOverride?.trim() || cred.email
   const fromName = settings.fromName?.trim() || cred.displayName

@@ -225,9 +225,26 @@ interface MtaVmtaData {
   hasRelayPassword: boolean
   presetKey: string | null
   needsReview: boolean
+  senderCredential: { id: number, email: string, banned: boolean, senderList: { id: number, name: string } } | null
 }
 
 const { data: vmtas, refresh: refreshVmtas } = await useFetch<MtaVmtaData[]>(() => `/api/mta-servers/${id.value}/vmtas`)
+
+// VMTAs generated from a Sender List (see "Sync VMTAs" in the campaign
+// editor) are grouped by list rather than shown one-by-one — a synced list
+// can easily have hundreds of these.
+const senderListGroups = computed(() => {
+  const groups = new Map<number, { id: number, name: string, vmtas: MtaVmtaData[] }>()
+  for (const v of vmtas.value || []) {
+    const sl = v.senderCredential?.senderList
+    if (!sl) continue
+    if (!groups.has(sl.id)) groups.set(sl.id, { id: sl.id, name: sl.name, vmtas: [] })
+    groups.get(sl.id)!.vmtas.push(v)
+  }
+  return [...groups.values()]
+})
+const manualVmtas = computed(() => (vmtas.value || []).filter(v => !v.senderCredential))
+const expandedGroups = reactive<Record<number, boolean>>({})
 
 const vmtaModalOpen = ref(false)
 const editingVmta = ref<MtaVmtaData | null>(null)
@@ -533,15 +550,81 @@ async function checkPtr(vmta: MtaVmtaData) {
       <p class="text-sm text-muted mb-3">
         Sending identities available on this PMTA instance — a <span class="font-mono">direct</span> one
         sends straight from this VPS's own IP (needs a matching PTR record at your host), a
-        <span class="font-mono">relay</span> one instead forwards through an upstream SMTP host (Gmail, Seznam,
-        any ESP you have credentials for — no DNS/PTR needed). Campaigns pick one per send.
+        <span class="font-mono">relay</span> one instead forwards through an upstream SMTP host. Campaigns pick
+        one per credential per send.
       </p>
+
       <div
-        v-if="vmtas?.length"
+        v-if="senderListGroups.length"
+        class="flex flex-col gap-3 mb-3"
+      >
+        <div
+          v-for="group in senderListGroups"
+          :key="group.id"
+          class="rounded-lg border border-default p-3"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              class="flex items-center gap-2 text-left"
+              @click="expandedGroups[group.id] = !expandedGroups[group.id]"
+            >
+              <UIcon :name="expandedGroups[group.id] ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" />
+              <span class="font-medium">{{ group.vmtas.length }} relay VMTAs from "{{ group.name }}"</span>
+            </button>
+            <NuxtLink
+              :to="`/senders/${group.id}`"
+              class="text-xs text-primary hover:underline"
+            >
+              View sender list
+            </NuxtLink>
+          </div>
+          <div
+            v-if="expandedGroups[group.id]"
+            class="mt-3 max-h-64 overflow-y-auto"
+          >
+            <table class="w-full text-sm">
+              <tbody>
+                <tr
+                  v-for="vmta in group.vmtas"
+                  :key="vmta.id"
+                  class="border-b border-default last:border-0"
+                >
+                  <td class="py-1.5 pr-2 font-mono text-xs">
+                    {{ vmta.senderCredential?.email }}
+                  </td>
+                  <td class="py-1.5 pr-2 text-right">
+                    <UBadge
+                      v-if="vmta.senderCredential?.banned"
+                      color="error"
+                      variant="subtle"
+                      size="sm"
+                    >
+                      banned
+                    </UBadge>
+                  </td>
+                  <td class="py-1.5 text-right">
+                    <UButton
+                      icon="i-lucide-trash-2"
+                      variant="ghost"
+                      color="error"
+                      size="xs"
+                      @click="deletingVmta = vmta"
+                    />
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-if="manualVmtas.length"
         class="flex flex-col gap-3"
       >
         <div
-          v-for="vmta in vmtas"
+          v-for="vmta in manualVmtas"
           :key="vmta.id"
           class="rounded-lg border border-default p-3 flex flex-col gap-2"
         >
@@ -627,10 +710,11 @@ async function checkPtr(vmta: MtaVmtaData) {
         </div>
       </div>
       <p
-        v-else
+        v-if="!senderListGroups.length && !manualVmtas.length"
         class="text-sm text-muted"
       >
-        No virtual MTAs configured yet — add a direct or relay identity above.
+        No virtual MTAs configured yet — add a direct or relay identity above, or sync one from a Sender
+        List in the Campaign editor.
       </p>
     </UCard>
 

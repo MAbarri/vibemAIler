@@ -84,6 +84,7 @@ model SenderCredential {
   bannedAt     DateTime?
   createdAt    DateTime   @default(now())
   senderList   SenderList @relation(fields: [senderListId], references: [id], onDelete: Cascade)
+  mtaVmtas     MtaVmta[]
 
   @@index([senderListId])
   @@map("sender_credentials")
@@ -389,10 +390,20 @@ model MtaVmta {
   heloDomain String?
 
   // type = 'relay': PMTA instead forwards through this upstream SMTP host
-  // using SMTP AUTH — no DNS/PTR requirements on this VPS, since delivery
-  // reputation is whichever upstream provider this points at. Standalone
-  // credentials (not tied to an existing Sender List) so this can point at
-  // literally any SMTP relay/ESP.
+  // using SMTP AUTH. Two ways to configure who to relay as:
+  //   - senderCredentialId set: reuse an existing SenderCredential's
+  //     email/password (and its SenderList's host/port/secure) — read
+  //     fresh at apply-time, nothing duplicated here. This is how bulk
+  //     "hundreds of relays" generation works (see
+  //     server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts) — one
+  //     VMTA per active credential in a chosen Sender List.
+  //   - relayHost/relayPort/relayUsername/relayPassword set directly:
+  //     a standalone one-off relay not tied to any Sender List (manual
+  //     "Add VMTA" flow, optionally from a provider preset).
+  // Exactly one of these two should be populated for a given relay row.
+  senderCredentialId Int?
+  senderCredential   SenderCredential? @relation(fields: [senderCredentialId], references: [id], onDelete: Cascade)
+
   relayHost     String?
   relayPort     Int?
   relayUsername String?
@@ -418,6 +429,7 @@ model MtaVmta {
   updatedAt DateTime @updatedAt
 
   @@unique([mtaServerId, name])
+  @@unique([mtaServerId, senderCredentialId])
   @@map("mta_vmtas")
 }
 

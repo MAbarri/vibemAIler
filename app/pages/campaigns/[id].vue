@@ -32,7 +32,6 @@ interface CampaignSettings {
   offerLinkCloaking?: boolean
   sendVia?: 'smtp' | 'mta'
   mtaServerId?: number | null
-  mtaVmtaId?: number | null
 }
 
 interface CampaignData {
@@ -178,8 +177,7 @@ const form = reactive<CampaignSettings>({
   offerLinkUrl: '',
   offerLinkCloaking: true,
   sendVia: 'smtp',
-  mtaServerId: null,
-  mtaVmtaId: null
+  mtaServerId: null
 })
 const nameEdit = ref('')
 
@@ -443,39 +441,56 @@ const previewSubject = computed(() => applyPlaceholders(form.subject, previewEma
 const previewText = computed(() => applyPlaceholders(form.text, previewEmail.value, previewLinks.value) || '')
 const previewHtml = computed(() => applyPlaceholders(form.html, previewEmail.value, previewLinks.value) || '')
 
-// ---------- MTA identity (VMTA) picker ----------
+// ---------- MTA VMTA sync (one relay identity per sender credential) ----------
+// PMTA's own vmta config is static (no per-message credential rotation), so
+// each active credential in the selected sender list needs its own matching
+// MtaVmta on the selected server — see
+// server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts. Campaigns
+// can't start until every active credential has one.
 
 interface MtaVmtaOption {
   id: number
-  name: string
-  label: string | null
-  type: 'direct' | 'relay'
+  senderCredentialId: number | null
 }
 
 const mtaVmtas = ref<MtaVmtaOption[]>([])
-watch(() => form.mtaServerId, async (mtaServerId) => {
+async function refreshMtaVmtas() {
   mtaVmtas.value = []
-  if (!mtaServerId) return
-  mtaVmtas.value = await $fetch<MtaVmtaOption[]>(`/api/mta-servers/${mtaServerId}/vmtas`)
-}, { immediate: true })
+  if (!form.mtaServerId) return
+  mtaVmtas.value = await $fetch<MtaVmtaOption[]>(`/api/mta-servers/${form.mtaServerId}/vmtas`)
+}
+watch(() => form.mtaServerId, refreshMtaVmtas, { immediate: true })
 
-const mtaVmtaOptions = computed(() => mtaVmtas.value.map(v => ({
-  label: `${v.label || v.name} (${v.type})`,
-  value: v.id
-})))
+const configuredCredentialIds = computed(() => new Set(
+  mtaVmtas.value.filter(v => v.senderCredentialId !== null).map(v => v.senderCredentialId)
+))
+const syncedCount = computed(() => testCredentials.value.filter(c => configuredCredentialIds.value.has(c.id)).length)
+const totalActiveCount = computed(() => testCredentials.value.length)
+const vmtasFullySynced = computed(() => totalActiveCount.value > 0 && syncedCount.value === totalActiveCount.value)
 
-// Keep the saved identity if it's still valid for the current server; only
-// fall back to the first one if there's no saved choice or it's stale.
-watch(mtaVmtas, (list) => {
-  if (!list.length) {
-    form.mtaVmtaId = null
-    return
+const mtaModeIncomplete = computed(() => form.sendVia === 'mta' && (!form.mtaServerId || !form.senderListId || !vmtasFullySynced.value))
+
+const syncingVmtas = ref(false)
+async function syncMtaVmtas() {
+  if (!form.mtaServerId || !form.senderListId) return
+  syncingVmtas.value = true
+  try {
+    const res = await $fetch<{ created: number, removed: number, applyError?: string }>(`/api/mta-servers/${form.mtaServerId}/vmtas/sync-sender-list`, {
+      method: 'POST',
+      body: { senderListId: form.senderListId }
+    })
+    await refreshMtaVmtas()
+    if (res.applyError) {
+      toast.add({ title: `Synced (+${res.created}/-${res.removed}), but failed to apply`, description: res.applyError, color: 'warning' })
+    } else {
+      toast.add({ title: `Synced — +${res.created} added, -${res.removed} removed`, color: 'success' })
+    }
+  } catch (err: any) {
+    toast.add({ title: 'Sync failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    syncingVmtas.value = false
   }
-  const stillValid = list.some(v => v.id === form.mtaVmtaId)
-  if (!stillValid) form.mtaVmtaId = list[0]!.id
-})
-
-const mtaModeIncomplete = computed(() => form.sendVia === 'mta' && (!form.mtaServerId || !form.mtaVmtaId))
+}
 
 // ---------- MTA relay trust check ----------
 
@@ -988,25 +1003,32 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
             </UFormField>
 
             <UFormField
-              v-if="form.mtaServerId"
-              label="Identity"
-              hint="Which sending identity (direct or relay) on this server to use"
-              class="max-w-sm"
+              v-if="form.mtaServerId && form.senderListId"
+              label="VMTA sync"
+              hint="PMTA can't rotate credentials on its own — each active sender credential needs its own relay identity (VMTA) on this server"
             >
-              <USelectMenu
-                :model-value="form.mtaVmtaId ?? undefined"
-                :items="mtaVmtaOptions"
-                value-key="value"
-                :disabled="!editable"
-                class="w-full"
-                placeholder="Select an identity"
-                @update:model-value="(v) => (form.mtaVmtaId = v ?? null)"
-              />
+              <div class="flex items-center gap-3">
+                <UBadge
+                  :color="vmtasFullySynced ? 'success' : 'warning'"
+                  variant="subtle"
+                >
+                  {{ syncedCount }} / {{ totalActiveCount }} synced
+                </UBadge>
+                <UButton
+                  size="xs"
+                  :color="vmtasFullySynced ? 'neutral' : 'primary'"
+                  :variant="vmtasFullySynced ? 'soft' : 'solid'"
+                  :loading="syncingVmtas"
+                  @click="syncMtaVmtas"
+                >
+                  Sync VMTAs
+                </UButton>
+              </div>
               <p
-                v-if="mtaVmtaOptions.length === 0"
+                v-if="totalActiveCount === 0"
                 class="text-xs text-muted mt-1.5"
               >
-                No VMTAs configured on this server yet. <NuxtLink :to="`/mta-servers/${form.mtaServerId}`" class="text-primary hover:underline">Add one</NuxtLink> first.
+                No active credentials in the selected sender list.
               </p>
             </UFormField>
 

@@ -127,6 +127,38 @@ interface VmtaRow {
   relayPort: number | null
   relayUsername: string | null
   relayPassword: string | null
+  senderCredentialId: number | null
+  senderCredential?: {
+    email: string
+    password: string
+    banned: boolean
+    senderList: { smtpHost: string, smtpPort: number, smtpSecure: boolean }
+  } | null
+}
+
+/** Resolves the effective host/port/username/password for a relay VMTA,
+ * whichever of the two ways it's configured (see MtaVmta.senderCredentialId
+ * in schema.prisma): either a linked SenderCredential (read fresh — never
+ * duplicated onto MtaVmta), or the standalone relayHost/.../relayPassword
+ * fields from the manual "Add VMTA" flow. Returns null (with a reason) when
+ * the row isn't ready to be rendered yet. */
+function resolveRelayCreds(vmta: VmtaRow): { host: string, port: number, username: string, password: string } | { error: string } {
+  if (vmta.senderCredentialId) {
+    const cred = vmta.senderCredential
+    if (!cred) return { error: 'linked sender credential no longer exists' }
+    if (cred.banned) return { error: 'linked sender credential is banned' }
+    if (cred.senderList.smtpSecure) {
+      // Implicit-TLS (e.g. port 465) smart-hosting isn't supported yet —
+      // rather than guess at an unverified PMTA directive for this, skip
+      // it with a clear reason. STARTTLS (587) Sender Lists work fine.
+      return { error: 'linked sender list uses implicit TLS (smtpSecure) — not supported for MTA relay yet, only STARTTLS' }
+    }
+    return { host: cred.senderList.smtpHost, port: cred.senderList.smtpPort, username: cred.email, password: cred.password }
+  }
+  if (!vmta.relayHost || !vmta.relayPort || !vmta.relayUsername || !vmta.relayPassword) {
+    return { error: 'missing relay host/port/username/password' }
+  }
+  return { host: vmta.relayHost, port: vmta.relayPort, username: vmta.relayUsername, password: decryptSecret(vmta.relayPassword) }
 }
 
 /** Builds a single named <virtual-mta> block for one MtaVmta row.
@@ -136,21 +168,21 @@ interface VmtaRow {
  * vmta.tpl, just rendered per-row instead of once per server.
  *
  * type = 'relay': PMTA instead forwards through an upstream authenticated
- * SMTP host (relayHost:relayPort) — same shape as the bundled (previously
- * unused) smtp-vmta.tpl, except smtp-source-ip is only included when a
- * sourceIp was actually provided (most single-IP VPSes don't need one —
- * PMTA falls back to the box's default outbound route). */
-function renderVmtaBlock(vmta: VmtaRow): string {
-  if (vmta.type === 'relay') {
-    const password = vmta.relayPassword ? decryptSecret(vmta.relayPassword) : ''
+ * SMTP host — same shape as the bundled (previously unused) smtp-vmta.tpl,
+ * except smtp-source-ip is only included when a sourceIp was actually
+ * provided (most single-IP VPSes don't need one — PMTA falls back to the
+ * box's default outbound route). Credentials come from resolveRelayCreds
+ * above (either a linked SenderCredential, or standalone fields). */
+function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, username: string, password: string }): string {
+  if (vmta.type === 'relay' && creds) {
     const lines = [`<virtual-mta ${vmta.name}>`]
     if (vmta.sourceIp) lines.push(`    smtp-source-ip ${vmta.sourceIp}`)
     lines.push(
       '    <domain *>',
       '        use-unencrypted-plain-auth yes',
-      `        auth-username ${vmta.relayUsername || ''}`,
-      `        auth-password ${password}`,
-      `        route ${vmta.relayHost}:${vmta.relayPort}`,
+      `        auth-username ${creds.username}`,
+      `        auth-password ${creds.password}`,
+      `        route ${creds.host}:${creds.port}`,
       '        use-starttls yes',
       '        require-starttls yes',
       '    </domain>',
@@ -555,7 +587,15 @@ export async function addTrustedRelayIp(serverId: number, ip: string) {
  */
 export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH, appendLog?: LogFn, skipRestart?: boolean }) {
   const server = await prisma.mtaServer.findUniqueOrThrow({ where: { id: serverId } })
-  const vmtas = await prisma.mtaVmta.findMany({ where: { mtaServerId: serverId }, orderBy: { id: 'asc' } })
+  const vmtas = await prisma.mtaVmta.findMany({
+    where: { mtaServerId: serverId },
+    orderBy: { id: 'asc' },
+    include: {
+      senderCredential: {
+        select: { email: true, password: true, banned: true, senderList: { select: { smtpHost: true, smtpPort: true, smtpSecure: true } } }
+      }
+    }
+  })
 
   const log: LogFn = opts?.appendLog || (async () => {})
   const ssh = opts?.ssh || new NodeSSH()
@@ -587,20 +627,30 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
     }
 
     for (const vmta of vmtas) {
-      if (vmta.type === 'direct' && (!vmta.sourceIp || !vmta.heloDomain)) {
-        await log(`Skipping "${vmta.name}" — direct VMTA is missing a source IP and/or HELO domain (needs review).`)
-        continue
-      }
-      if (vmta.type === 'relay' && (!vmta.relayHost || !vmta.relayPort || !vmta.relayUsername)) {
-        await log(`Skipping "${vmta.name}" — relay VMTA is missing host/port/username.`)
+      if (vmta.type === 'direct') {
+        if (!vmta.sourceIp || !vmta.heloDomain) {
+          await log(`Skipping "${vmta.name}" — direct VMTA is missing a source IP and/or HELO domain (needs review).`)
+          continue
+        }
+        const content = renderVmtaBlock(vmta)
+        const localPath = join(tmpDir, `${vmta.name}.conf`)
+        await writeFile(localPath, content, 'utf8')
+        await ssh.putFile(localPath, `/etc/pmta/vmtas/${vmta.name}.conf`)
+        await log(`Uploaded /etc/pmta/vmtas/${vmta.name}.conf (direct)`)
         continue
       }
 
-      const content = renderVmtaBlock(vmta)
+      const creds = resolveRelayCreds(vmta)
+      if ('error' in creds) {
+        await log(`Skipping "${vmta.name}" — relay VMTA ${creds.error}.`)
+        continue
+      }
+
+      const content = renderVmtaBlock(vmta, creds)
       const localPath = join(tmpDir, `${vmta.name}.conf`)
       await writeFile(localPath, content, 'utf8')
       await ssh.putFile(localPath, `/etc/pmta/vmtas/${vmta.name}.conf`)
-      await log(`Uploaded /etc/pmta/vmtas/${vmta.name}.conf (${vmta.type})`)
+      await log(`Uploaded /etc/pmta/vmtas/${vmta.name}.conf (relay)`)
     }
 
     if (!opts?.skipRestart) {

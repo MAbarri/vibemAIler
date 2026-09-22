@@ -41,12 +41,12 @@ export interface CampaignSettings {
   // connecting directly to the sender list's own SMTP host — the sender
   // list/credentials are still used for From-identity rotation/pacing (see
   // resolveCredentials), only the actual SMTP connection+auth changes.
+  // Each credential must have a matching MtaVmta on that server (one VMTA
+  // per credential — see server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts)
+  // before a campaign can send this way; resolveCredentials looks these up
+  // and tags each one with its vmtaName.
   sendVia?: 'smtp' | 'mta'
   mtaServerId?: number | null
-  // Which of that server's named VMTAs (direct or relay identity) to send
-  // through — tagged onto each message via an X-Virtual-MTA header so PMTA
-  // routes it correctly (see resolveMtaVmtaName below).
-  mtaVmtaId?: number | null
 }
 
 interface EngineCredential {
@@ -54,6 +54,10 @@ interface EngineCredential {
   email: string
   pass: string
   displayName: string
+  // Set when sendVia === 'mta' — the name of this credential's matching
+  // MtaVmta, tagged onto each message it sends as an X-Virtual-MTA header
+  // so PMTA routes it through the right relay identity (see runOneBatch).
+  vmtaName?: string
 }
 
 interface EngineProxy {
@@ -66,9 +70,6 @@ interface EngineState {
   credentials: EngineCredential[]
   smtp: { host: string, port: number, secure: boolean, noAuth?: boolean }
   proxies: EngineProxy[]
-  // Set when sending via an MTA server — the name of the chosen VMTA,
-  // tagged onto each message as an X-Virtual-MTA header (see runOneBatch).
-  mtaVmtaName?: string
   credentialQuota: Record<string, number>
   rrPointer: number
   queueIndex: number
@@ -147,7 +148,33 @@ async function resolveCredentials(settings: CampaignSettings): Promise<EngineCre
   if (rows.length === 0) {
     throw new Error('No active (non-banned) credentials in the selected sender list')
   }
-  return rows.map(r => ({ id: r.id, email: r.email, pass: r.password, displayName: r.displayName }))
+
+  if (settings.sendVia !== 'mta') {
+    return rows.map(r => ({ id: r.id, email: r.email, pass: r.password, displayName: r.displayName }))
+  }
+
+  // Each credential needs its own matching VMTA on the selected MTA server
+  // (see server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts) — one
+  // relay identity per mailbox, since PMTA's own vmta config is static and
+  // can't rotate credentials the way this loop otherwise would. Bail out
+  // clearly (rather than silently sending some without the right header)
+  // if the sync hasn't been run/kept up to date.
+  if (!settings.mtaServerId) throw new Error('No MTA server selected for this campaign')
+  const vmtas = await prisma.mtaVmta.findMany({
+    where: { mtaServerId: settings.mtaServerId, senderCredentialId: { in: rows.map(r => r.id) } },
+    select: { senderCredentialId: true, name: true }
+  })
+  const vmtaNameByCredentialId = new Map(vmtas.map(v => [v.senderCredentialId!, v.name]))
+
+  const missing = rows.filter(r => !vmtaNameByCredentialId.has(r.id))
+  if (missing.length > 0) {
+    throw new Error(
+      `${missing.length} of ${rows.length} sender credential(s) aren't configured as VMTAs yet on the selected MTA server `
+      + '— use "Sync VMTAs" in the campaign editor first.'
+    )
+  }
+
+  return rows.map(r => ({ id: r.id, email: r.email, pass: r.password, displayName: r.displayName, vmtaName: vmtaNameByCredentialId.get(r.id) }))
 }
 
 async function resolveSmtp(settings: CampaignSettings): Promise<{ host: string, port: number, secure: boolean, noAuth?: boolean }> {
@@ -163,19 +190,6 @@ async function resolveSmtp(settings: CampaignSettings): Promise<{ host: string, 
   const senderList = await prisma.senderList.findUnique({ where: { id: settings.senderListId } })
   if (!senderList) throw new Error('Selected sender list no longer exists')
   return { host: senderList.smtpHost, port: senderList.smtpPort, secure: senderList.smtpSecure }
-}
-
-/** The name of the MtaVmta (direct or relay identity) this campaign should
- * send through, tagged onto each message via an X-Virtual-MTA header so
- * PMTA (process-x-virtual-mta yes is already enabled — see
- * pmta_sources.conf) routes it through the right one. Undefined when not
- * sending via an MTA server. */
-async function resolveMtaVmtaName(settings: CampaignSettings): Promise<string | undefined> {
-  if (settings.sendVia !== 'mta') return undefined
-  if (!settings.mtaVmtaId) throw new Error('No sending identity (VMTA) selected for this MTA server')
-  const vmta = await prisma.mtaVmta.findFirst({ where: { id: settings.mtaVmtaId, mtaServerId: settings.mtaServerId ?? undefined } })
-  if (!vmta) throw new Error('Selected sending identity no longer exists on this MTA server')
-  return vmta.name
 }
 
 async function resolveProxies(settings: CampaignSettings): Promise<EngineProxy[]> {
@@ -334,9 +348,9 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
     const cred = state.credentials[credIndex]!
     const from = buildFrom(cred, settings)
     const headers = parseHeaders(settings.headersRaw)
-    // Tag the message so PMTA routes it through the chosen direct/relay
-    // identity instead of whatever its default vmta would be.
-    if (state.mtaVmtaName) headers['X-Virtual-MTA'] = state.mtaVmtaName
+    // Tag the message so PMTA routes it through this credential's own
+    // direct/relay identity instead of whatever its default vmta would be.
+    if (cred.vmtaName) headers['X-Virtual-MTA'] = cred.vmtaName
 
     for (let i = 0; i < tos.length; i++) {
       const to = tos[i]!
@@ -524,7 +538,6 @@ export async function startCampaign(campaignId: number) {
   const smtp = await resolveSmtp(settings)
   const proxies = await resolveProxies(settings)
   const mtaServerName = await resolveMtaServerName(settings)
-  const mtaVmtaName = await resolveMtaVmtaName(settings)
 
   const run = await prisma.campaignRun.create({
     data: {
@@ -547,7 +560,6 @@ export async function startCampaign(campaignId: number) {
     credentials,
     smtp,
     proxies,
-    mtaVmtaName,
     credentialQuota: Object.fromEntries(credentials.map(c => [c.id, settings.perCredential])),
     rrPointer: 0,
     queueIndex: 0,
@@ -591,7 +603,6 @@ export async function resumeCampaign(campaignId: number) {
   const credentials = await resolveCredentials(settings)
   const smtp = await resolveSmtp(settings)
   const proxies = await resolveProxies(settings)
-  const mtaVmtaName = await resolveMtaVmtaName(settings)
 
   const prevQuota = (campaign.credentialQuota as Record<string, number>) || {}
   const credentialQuota: Record<string, number> = {}
@@ -611,7 +622,6 @@ export async function resumeCampaign(campaignId: number) {
     credentials,
     smtp,
     proxies,
-    mtaVmtaName,
     credentialQuota,
     rrPointer: campaign.rrPointer,
     queueIndex: Math.min(campaign.queueIndex, recipients.length),
