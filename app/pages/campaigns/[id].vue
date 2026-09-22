@@ -385,8 +385,11 @@ const testCredentials = ref<{ id: number, email: string, displayName: string, ba
 watch(() => form.senderListId, async (senderListId) => {
   testCredentials.value = []
   if (!senderListId) return
-  const res = await $fetch<{ credentials: typeof testCredentials.value }>(`/api/senders/${senderListId}`)
-  testCredentials.value = res.credentials.filter(c => !c.banned)
+  // Unpaginated — sender lists here can have thousands of credentials, and
+  // server/api/senders/[id].get.ts (used for the Senders UI table) is
+  // capped at 200/page.
+  const res = await $fetch<{ credentials: { id: number, email: string, displayName: string }[] }>(`/api/senders/${senderListId}/active-credentials`)
+  testCredentials.value = res.credentials.map(c => ({ ...c, banned: false }))
 }, { immediate: true })
 
 // Keep the saved test credential selection if it's still valid for the
@@ -447,25 +450,25 @@ const previewHtml = computed(() => applyPlaceholders(form.html, previewEmail.val
 // MtaVmta on the selected server — see
 // server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts. Campaigns
 // can't start until every active credential has one.
+//
+// Status is computed server-side (a couple of COUNT queries) rather than by
+// fetching every credential/vmta to the client — sender lists here can have
+// thousands of rows, so shipping them all down just to compute a count
+// doesn't scale (and was the reason the very first version of this showed
+// a capped-at-50 status).
 
-interface MtaVmtaOption {
-  id: number
-  senderCredentialId: number | null
+const vmtaSyncStatus = ref<{ total: number, synced: number } | null>(null)
+async function refreshVmtaSyncStatus() {
+  vmtaSyncStatus.value = null
+  if (!form.mtaServerId || !form.senderListId) return
+  vmtaSyncStatus.value = await $fetch(`/api/mta-servers/${form.mtaServerId}/vmtas/sync-status`, {
+    query: { senderListId: form.senderListId }
+  })
 }
+watch([() => form.mtaServerId, () => form.senderListId], refreshVmtaSyncStatus, { immediate: true })
 
-const mtaVmtas = ref<MtaVmtaOption[]>([])
-async function refreshMtaVmtas() {
-  mtaVmtas.value = []
-  if (!form.mtaServerId) return
-  mtaVmtas.value = await $fetch<MtaVmtaOption[]>(`/api/mta-servers/${form.mtaServerId}/vmtas`)
-}
-watch(() => form.mtaServerId, refreshMtaVmtas, { immediate: true })
-
-const configuredCredentialIds = computed(() => new Set(
-  mtaVmtas.value.filter(v => v.senderCredentialId !== null).map(v => v.senderCredentialId)
-))
-const syncedCount = computed(() => testCredentials.value.filter(c => configuredCredentialIds.value.has(c.id)).length)
-const totalActiveCount = computed(() => testCredentials.value.length)
+const syncedCount = computed(() => vmtaSyncStatus.value?.synced ?? 0)
+const totalActiveCount = computed(() => vmtaSyncStatus.value?.total ?? 0)
 const vmtasFullySynced = computed(() => totalActiveCount.value > 0 && syncedCount.value === totalActiveCount.value)
 
 const mtaModeIncomplete = computed(() => form.sendVia === 'mta' && (!form.mtaServerId || !form.senderListId || !vmtasFullySynced.value))
@@ -479,7 +482,7 @@ async function syncMtaVmtas() {
       method: 'POST',
       body: { senderListId: form.senderListId }
     })
-    await refreshMtaVmtas()
+    await refreshVmtaSyncStatus()
     if (res.applyError) {
       toast.add({ title: `Synced (+${res.created}/-${res.removed}), but failed to apply`, description: res.applyError, color: 'warning' })
     } else {

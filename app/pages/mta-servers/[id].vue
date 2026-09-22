@@ -361,8 +361,19 @@ const reapplyingVmtas = ref(false)
 async function reapplyVmtaConfigs() {
   reapplyingVmtas.value = true
   try {
-    await $fetch(`/api/mta-servers/${id.value}/vmtas/apply`, { method: 'POST' })
-    toast.add({ title: 'VMTA configs reapplied — pmta restarted', color: 'success' })
+    const res = await $fetch<{ uploaded: number, skipped: number, failed: { name: string, error: string }[] }>(
+      `/api/mta-servers/${id.value}/vmtas/apply`,
+      { method: 'POST' }
+    )
+    if (res.failed.length > 0) {
+      toast.add({
+        title: `Applied with ${res.failed.length} failure(s)`,
+        description: `${res.uploaded} uploaded, ${res.skipped} skipped, failed: ${res.failed.slice(0, 5).map(f => f.name).join(', ')}${res.failed.length > 5 ? ', ...' : ''}`,
+        color: 'warning'
+      })
+    } else {
+      toast.add({ title: `Applied — ${res.uploaded} uploaded, ${res.skipped} skipped`, color: 'success' })
+    }
     await refreshVmtas()
   } catch (err: any) {
     toast.add({ title: 'Failed to reapply', description: err?.data?.statusMessage, color: 'error' })

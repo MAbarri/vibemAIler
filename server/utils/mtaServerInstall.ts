@@ -585,7 +585,22 @@ export async function addTrustedRelayIp(serverId: number, ip: string) {
  * with a logged warning rather than aborting the whole apply, so one
  * incomplete/needs-review VMTA doesn't block the others from going live.
  */
-export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH, appendLog?: LogFn, skipRestart?: boolean }) {
+export interface ApplyVmtaConfigsResult {
+  uploaded: number
+  skipped: number
+  failed: { name: string, error: string }[]
+}
+
+/** Splits `items` into chunks of at most `size` — used to keep remote shell
+ * commands (e.g. bulk `rm -f`) from growing unboundedly long when there are
+ * thousands of vmtas. */
+function chunk<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = []
+  for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size))
+  return chunks
+}
+
+export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH, appendLog?: LogFn, skipRestart?: boolean }): Promise<ApplyVmtaConfigsResult> {
   const server = await prisma.mtaServer.findUniqueOrThrow({ where: { id: serverId } })
   const vmtas = await prisma.mtaVmta.findMany({
     where: { mtaServerId: serverId },
@@ -601,6 +616,7 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
   const ssh = opts?.ssh || new NodeSSH()
   const ownsSsh = !opts?.ssh
   let tmpDir: string | undefined
+  const result: ApplyVmtaConfigsResult = { uploaded: 0, skipped: 0, failed: [] }
 
   try {
     if (ownsSsh) {
@@ -610,48 +626,68 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
 
     tmpDir = await mkdtemp(join(tmpdir(), 'pmta-vmtas-'))
 
-    // Remove stale vmta files (no longer backed by a DB row) before
-    // uploading the current set.
-    const existing = await ssh.execCommand('ls /etc/pmta/vmtas/*.conf 2>/dev/null')
-    const existingNames = existing.stdout
-      .split('\n')
-      .map(l => l.trim())
-      .filter(Boolean)
-      .map(p => p.split('/').pop()!.replace(/\.conf$/, ''))
-    const currentNames = new Set(vmtas.map(v => v.name))
-    for (const name of existingNames) {
-      if (!currentNames.has(name)) {
-        await ssh.execCommand(`rm -f /etc/pmta/vmtas/${name}.conf`)
-        await log(`Removed stale /etc/pmta/vmtas/${name}.conf`)
-      }
-    }
-
+    // Render every ready vmta's config into the local scratch dir first —
+    // pure local/DB work, fast even at thousands of rows. Rows that aren't
+    // ready yet (missing IP/HELO/relay creds, or whose linked credential
+    // got banned/deleted since this was generated) are skipped with a
+    // logged reason rather than uploaded broken.
+    const currentNames = new Set<string>()
     for (const vmta of vmtas) {
       if (vmta.type === 'direct') {
         if (!vmta.sourceIp || !vmta.heloDomain) {
           await log(`Skipping "${vmta.name}" — direct VMTA is missing a source IP and/or HELO domain (needs review).`)
+          result.skipped++
           continue
         }
-        const content = renderVmtaBlock(vmta)
-        const localPath = join(tmpDir, `${vmta.name}.conf`)
-        await writeFile(localPath, content, 'utf8')
-        await ssh.putFile(localPath, `/etc/pmta/vmtas/${vmta.name}.conf`)
-        await log(`Uploaded /etc/pmta/vmtas/${vmta.name}.conf (direct)`)
+        await writeFile(join(tmpDir, `${vmta.name}.conf`), renderVmtaBlock(vmta), 'utf8')
+        currentNames.add(vmta.name)
         continue
       }
 
       const creds = resolveRelayCreds(vmta)
       if ('error' in creds) {
         await log(`Skipping "${vmta.name}" — relay VMTA ${creds.error}.`)
+        result.skipped++
         continue
       }
-
-      const content = renderVmtaBlock(vmta, creds)
-      const localPath = join(tmpDir, `${vmta.name}.conf`)
-      await writeFile(localPath, content, 'utf8')
-      await ssh.putFile(localPath, `/etc/pmta/vmtas/${vmta.name}.conf`)
-      await log(`Uploaded /etc/pmta/vmtas/${vmta.name}.conf (relay)`)
+      await writeFile(join(tmpDir, `${vmta.name}.conf`), renderVmtaBlock(vmta, creds), 'utf8')
+      currentNames.add(vmta.name)
     }
+
+    // Remove stale vmta files (no longer backed by a ready DB row) before
+    // uploading the current set — batched into a handful of `rm -f` calls
+    // rather than one exec per file, since this server can have thousands.
+    const existing = await ssh.execCommand('ls /etc/pmta/vmtas/*.conf 2>/dev/null')
+    const existingNames = existing.stdout
+      .split('\n')
+      .map(l => l.trim())
+      .filter(Boolean)
+      .map(p => p.split('/').pop()!.replace(/\.conf$/, ''))
+    const staleNames = existingNames.filter(name => !currentNames.has(name))
+    for (const batch of chunk(staleNames, 300)) {
+      await ssh.execCommand(`rm -f ${batch.map(n => `/etc/pmta/vmtas/${n}.conf`).join(' ')}`)
+    }
+    if (staleNames.length > 0) await log(`Removed ${staleNames.length} stale vmta file(s).`)
+
+    // Bulk-upload everything in parallel (with per-file error tracking) —
+    // sequential ssh.putFile in a loop doesn't scale to servers with
+    // thousands of relay VMTAs (one round-trip each is far too slow, and a
+    // single failure used to abort the whole batch silently).
+    await ssh.putDirectory(tmpDir, '/etc/pmta/vmtas', {
+      recursive: false,
+      concurrency: 10,
+      tick: (localFile, remoteFile, error) => {
+        if (error) {
+          result.failed.push({ name: localFile.split('/').pop()!.replace(/\.conf$/, ''), error: error.message })
+        } else {
+          result.uploaded++
+        }
+      }
+    })
+    if (result.failed.length > 0) {
+      await log(`Failed to upload ${result.failed.length} vmta file(s): ${result.failed.slice(0, 10).map(f => f.name).join(', ')}${result.failed.length > 10 ? ', ...' : ''}`)
+    }
+    await log(`Uploaded ${result.uploaded} vmta file(s)${result.skipped ? ` (${result.skipped} skipped)` : ''}.`)
 
     if (!opts?.skipRestart) {
       const restart = await ssh.execCommand('systemctl restart pmta')
@@ -659,9 +695,16 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
         throw new Error(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}`)
       }
       await log('pmta restarted.')
+
+      // Sanity-check that the restart actually picked up the new config —
+      // PMTA's own file count should now match what we just uploaded.
+      const count = await ssh.execCommand('ls /etc/pmta/vmtas/*.conf 2>/dev/null | wc -l')
+      await log(`/etc/pmta/vmtas now has ${count.stdout.trim()} file(s) on disk.`)
     }
   } finally {
     if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
     if (ownsSsh) ssh.dispose()
   }
+
+  return result
 }

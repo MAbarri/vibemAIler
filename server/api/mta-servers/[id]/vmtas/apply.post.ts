@@ -7,8 +7,8 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    await applyVmtaConfigs(mtaServerId)
-    return { ok: true }
+    const result = await applyVmtaConfigs(mtaServerId)
+    return { ok: true, ...result }
   } catch (err: any) {
     throw createError({ statusCode: 400, statusMessage: err.message })
   }
