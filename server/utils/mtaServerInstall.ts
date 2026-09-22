@@ -15,6 +15,23 @@ import { MTA_VMTA_RELAY_PRESETS, DEFAULT_AUTO_VMTA_PRESET_KEYS } from '#shared/u
 // via the Settings page instead, and uploaded per-install if present.
 const ASSETS_DIR = join(process.cwd(), 'server/assets/pmta')
 
+/** systemd unit for pmta_rewrite_proxy.pl (bundled in ASSETS_DIR, uploaded
+ * to /etc/pmta/ — see applyVmtaConfigs). Perl is already guaranteed
+ * present on these boxes (required by PMTA's own installer). */
+const PMTA_REWRITE_PROXY_UNIT = `[Unit]
+Description=PMTA relay MAIL FROM AUTH= parameter rewrite proxy
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/perl /etc/pmta/pmta_rewrite_proxy.pl /etc/pmta/pmta_rewrite_targets.conf
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+`
+
 type LogFn = (line: string) => Promise<void>
 
 /** Runs a remote command, logs its command line + output, and throws (with
@@ -198,15 +215,17 @@ function resolveRelayCreds(vmta: VmtaRow): { host: string, port: number, usernam
  *
  * The fix: route through a local stunnel instance instead (see
  * renderStunnelConfig/applyStunnelConfig below) — stunnel uses the OS's own
- * modern OpenSSL to do the real STARTTLS+TLS1.2+ handshake to the upstream,
- * and presents a plain, unencrypted SMTP socket on 127.0.0.1 that PMTA
- * talks to as if it were talking to the real server directly (confirmed
- * working end-to-end, including AUTH, against smtp.seznam.cz). So here we
- * route to that local port instead of the real host/port, and skip
- * use-starttls entirely (PMTA doesn't need to attempt it — the local
- * connection is never encrypted, stunnel handles that transparently on the
- * other side). smtp-source-ip is only included when a sourceIp was
- * actually provided (most single-IP VPSes don't need one). */
+ * modern OpenSSL to do the real STARTTLS+TLS1.2+ handshake to the upstream.
+ * It doesn't present that plain local socket straight to PMTA though — a
+ * small rewrite proxy (pmta_rewrite_proxy.pl, see renderRewriteTargetsConfig)
+ * sits in between to strip a MAIL-FROM parameter PMTA unconditionally
+ * appends that some providers hard-reject (see that function's comment).
+ * So here we route to the *rewrite proxy's* local port (which itself talks
+ * to stunnel, not the real host/port directly), and skip use-starttls
+ * entirely (PMTA doesn't need to attempt it — the local connection is
+ * never encrypted, stunnel handles that transparently further down the
+ * chain). smtp-source-ip is only included when a sourceIp was actually
+ * provided (most single-IP VPSes don't need one). */
 function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, username: string, password: string, localPort: number }): string {
   if (vmta.type === 'relay' && creds) {
     const lines = [`<virtual-mta ${vmta.name}>`]
@@ -230,22 +249,46 @@ function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, us
   ].join('\n')
 }
 
-/** Base local port for the stunnel relay tunnels (see above) — one per
- * distinct (host, port) target used across this server's relay vmtas,
+/** Base local port that relay vmta files route to — this is the rewrite
+ * proxy (see renderRewriteTargetsConfig below), NOT stunnel directly. One
+ * per distinct (host, port) target used across this server's relay vmtas,
  * assigned deterministically (sorted, sequential) each time
- * applyVmtaConfigs runs so the vmta files and stunnel.conf generated in
- * the same pass always agree, without needing to persist a mapping. */
-const STUNNEL_BASE_PORT = 20025
+ * applyVmtaConfigs runs so the vmta files and proxy/stunnel configs
+ * generated in the same pass always agree, without needing to persist a
+ * mapping. */
+const REWRITE_PROXY_BASE_PORT = 20025
 
-function renderStunnelConfig(targets: { host: string, port: number, localPort: number }[]): string {
+/** Base local port stunnel itself listens on — one per distinct target,
+ * same indexing as REWRITE_PROXY_BASE_PORT. Only the rewrite proxy talks
+ * to these ports; PMTA never does directly (see renderVmtaBlock). */
+const STUNNEL_BASE_PORT = 21025
+
+function renderStunnelConfig(targets: { host: string, port: number, stunnelPort: number }[]): string {
   const lines = ['pid = /var/run/stunnel.pid', 'client = yes', 'protocol = smtp', '']
   for (const t of targets) {
     lines.push(`[relay-${sanitizeVmtaName(`${t.host}-${t.port}`)}]`)
-    lines.push(`accept = 127.0.0.1:${t.localPort}`)
+    lines.push(`accept = 127.0.0.1:${t.stunnelPort}`)
     lines.push(`connect = ${t.host}:${t.port}`)
     lines.push('')
   }
   return lines.join('\n')
+}
+
+/** Config file for pmta_rewrite_proxy.pl (bundled in server/assets/pmta) —
+ * one "<listen_port> <connect_port>" pair per line. This proxy sits
+ * between PMTA and stunnel: PMTA connects to <listen_port> (what
+ * renderVmtaBlock's `route` points relay vmtas at) thinking it's talking
+ * to the real server, the proxy strips the ESMTP "AUTH=" MAIL FROM
+ * parameter PMTA unconditionally appends to authenticated relay
+ * connections (some providers — confirmed: Seznam — hard-reject the whole
+ * MAIL FROM command over this with "555 ...; missing quotes?"-style
+ * errors, desyncing PMTA's pipelined RCPT/DATA and silently killing the
+ * delivery; others, confirmed Gmail, tolerate it fine either way, so
+ * stripping it is safe universally), then forwards everything else
+ * byte-for-byte to <connect_port> — the matching local stunnel instance,
+ * which does the real TLS to the actual upstream host. */
+function renderRewriteTargetsConfig(targets: { rewritePort: number, stunnelPort: number }[]): string {
+  return targets.map(t => `${t.rewritePort} ${t.stunnelPort}`).join('\n') + '\n'
 }
 
 /** Parses MtaServer.trustedRelayIps ("one IP/CIDR per line", commas also
@@ -692,9 +735,9 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
 
     // First pass: resolve every relay vmta's creds so we know the full set
     // of distinct upstream (host, port) targets that need a local stunnel
-    // tunnel — assigned deterministically (sorted, sequential) so this
-    // pass and the vmta-rendering pass below always agree, without having
-    // to persist a port mapping anywhere.
+    // tunnel + rewrite proxy listener — assigned deterministically (sorted,
+    // sequential) so this pass and the vmta-rendering pass below always
+    // agree, without having to persist a port mapping anywhere.
     const relayResolved = new Map<string, { host: string, port: number, username: string, password: string }>()
     for (const vmta of vmtas) {
       if (vmta.type !== 'relay') continue
@@ -704,20 +747,24 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
     }
     const targetKey = (host: string, port: number) => `${host}:${port}`
     const distinctTargets = [...new Set([...relayResolved.values()].map(c => targetKey(c.host, c.port)))].sort()
-    const localPortByTarget = new Map(distinctTargets.map((key, i) => [key, STUNNEL_BASE_PORT + i]))
+    const rewritePortByTarget = new Map(distinctTargets.map((key, i) => [key, REWRITE_PROXY_BASE_PORT + i]))
+    const stunnelPortByTarget = new Map(distinctTargets.map((key, i) => [key, STUNNEL_BASE_PORT + i]))
 
     if (distinctTargets.length > 0) {
-      // Route relay VMTAs through a local stunnel instead of talking TLS
-      // directly (see renderVmtaBlock's comment for why) — stunnel uses
-      // the OS's own modern OpenSSL, PMTA's bundled one physically can't
-      // do TLS 1.1/1.2 at all. Install is idempotent/cheap, safe to run on
-      // every apply (covers already-installed servers picking this up for
-      // the first time, not just fresh installs).
+      // Route relay VMTAs through a local stunnel + rewrite proxy chain
+      // instead of talking TLS directly (see renderVmtaBlock's comment for
+      // why) — stunnel uses the OS's own modern OpenSSL, PMTA's bundled
+      // one physically can't do TLS 1.1/1.2 at all; the rewrite proxy
+      // strips a MAIL-FROM parameter PMTA unconditionally sends that some
+      // providers reject outright (see renderRewriteTargetsConfig).
+      // Install is idempotent/cheap, safe to run on every apply (covers
+      // already-installed servers picking this up for the first time, not
+      // just fresh installs).
       await ssh.execCommand('rpm -q stunnel >/dev/null 2>&1 || (yum install -y stunnel || dnf install -y stunnel)')
 
       const stunnelTargets = distinctTargets.map((key) => {
         const [host, portStr] = key.split(':')
-        return { host: host!, port: Number(portStr), localPort: localPortByTarget.get(key)! }
+        return { host: host!, port: Number(portStr), stunnelPort: stunnelPortByTarget.get(key)! }
       })
       const stunnelConfPath = join(tmpDir, 'stunnel.conf')
       await writeFile(stunnelConfPath, renderStunnelConfig(stunnelTargets), 'utf8')
@@ -728,6 +775,37 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
         await log(`Warning: stunnel restart failed (exit ${stunnelRestart.code}): ${stunnelRestart.stderr.trim() || stunnelRestart.stdout.trim()}`)
       } else {
         await log(`stunnel configured with ${distinctTargets.length} relay target(s), restarted.`)
+      }
+
+      // Rewrite proxy: bundled perl script + a systemd unit to keep it
+      // running, both (re)installed idempotently on every apply so an
+      // already-installed server picks this up too. The targets config
+      // (which port pairs with which) is regenerated and the service
+      // restarted every time, same as stunnel above.
+      const proxyScript = await readFile(join(ASSETS_DIR, 'pmta_rewrite_proxy.pl'), 'utf8')
+      const proxyScriptPath = join(tmpDir, 'pmta_rewrite_proxy.pl')
+      await writeFile(proxyScriptPath, proxyScript, 'utf8')
+      await ssh.putFile(proxyScriptPath, '/etc/pmta/pmta_rewrite_proxy.pl')
+
+      const rewriteTargets = distinctTargets.map(key => ({
+        rewritePort: rewritePortByTarget.get(key)!,
+        stunnelPort: stunnelPortByTarget.get(key)!
+      }))
+      const rewriteConfPath = join(tmpDir, 'pmta_rewrite_targets.conf')
+      await writeFile(rewriteConfPath, renderRewriteTargetsConfig(rewriteTargets), 'utf8')
+      await ssh.putFile(rewriteConfPath, '/etc/pmta/pmta_rewrite_targets.conf')
+
+      const unitPath = join(tmpDir, 'pmta-rewrite-proxy.service')
+      await writeFile(unitPath, PMTA_REWRITE_PROXY_UNIT, 'utf8')
+      await ssh.putFile(unitPath, '/etc/systemd/system/pmta-rewrite-proxy.service')
+
+      const proxyRestart = await ssh.execCommand(
+        'systemctl daemon-reload && systemctl enable --now pmta-rewrite-proxy && systemctl restart pmta-rewrite-proxy'
+      )
+      if (proxyRestart.code !== 0) {
+        await log(`Warning: pmta-rewrite-proxy restart failed (exit ${proxyRestart.code}): ${proxyRestart.stderr.trim() || proxyRestart.stdout.trim()}`)
+      } else {
+        await log(`pmta-rewrite-proxy configured with ${distinctTargets.length} relay target(s), restarted.`)
       }
     }
 
@@ -756,7 +834,7 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
         result.skipped++
         continue
       }
-      const localPort = localPortByTarget.get(targetKey(creds.host, creds.port))!
+      const localPort = rewritePortByTarget.get(targetKey(creds.host, creds.port))!
       await writeFile(join(vmtaFilesDir, `${vmta.name}.conf`), renderVmtaBlock(vmta, { ...creds, localPort }), 'utf8')
       currentNames.add(vmta.name)
     }
