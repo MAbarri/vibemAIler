@@ -529,6 +529,129 @@ const previewSubject = computed(() => applyPlaceholders(form.subject, previewEma
 const previewText = computed(() => applyPlaceholders(form.text, previewEmail.value, previewLinks.value, previewName) || '')
 const previewHtml = computed(() => applyPlaceholders(previewTrackedHtml.value, previewEmail.value, previewLinks.value, previewName) || '')
 
+// ---------- Preview: raw MIME source simulation ----------
+// Purely for the "View source" toggle — approximates what nodemailer would
+// actually put on the wire (headers + Content-Transfer-Encoding-encoded
+// body), so the operator can sanity-check how their content survives
+// quoted-printable/base64 encoding before sending. Not byte-for-byte
+// identical to nodemailer's real output (boundary strings, exact header
+// ordering, etc. will differ) — good enough to catch encoding issues.
+const viewSource = ref(false)
+watch(previewOpen, (open) => {
+  if (open) viewSource.value = false
+})
+
+function encodeHeaderValue(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (!/[^\x00-\x7F]/.test(value)) return value
+  const bytes = new TextEncoder().encode(value)
+  let binary = ''
+  for (const b of bytes) binary += String.fromCharCode(b)
+  return `=?UTF-8?B?${btoa(binary)}?=`
+}
+
+function qpEncodeLine(line: string): string {
+  const bytes = new TextEncoder().encode(line)
+  let out = ''
+  let lineLen = 0
+  for (const byte of bytes) {
+    const needsEscape = byte === 61 || byte < 32 || byte > 126
+    const chunkLen = needsEscape ? 3 : 1
+    if (lineLen + chunkLen > 75) {
+      out += '=\r\n'
+      lineLen = 0
+    }
+    if (needsEscape) {
+      out += '=' + byte.toString(16).toUpperCase().padStart(2, '0')
+    } else {
+      out += String.fromCharCode(byte)
+    }
+    lineLen += chunkLen
+  }
+  return out
+}
+
+function quotedPrintableEncode(text: string): string {
+  return text.split(/\r?\n/).map(qpEncodeLine).join('\r\n')
+}
+
+function base64EncodeWrapped(text: string): string {
+  const bytes = new TextEncoder().encode(text)
+  let binary = ''
+  for (const b of bytes) binary += String.fromCharCode(b)
+  const b64 = btoa(binary)
+  const lines: string[] = []
+  for (let i = 0; i < b64.length; i += 76) lines.push(b64.slice(i, i + 76))
+  return lines.join('\r\n')
+}
+
+function encodeBody(text: string, encoding: string): string {
+  if (encoding === 'base64') return base64EncodeWrapped(text)
+  if (encoding === '7bit' || encoding === '8bit') return text.replace(/\r?\n/g, '\r\n')
+  return quotedPrintableEncode(text) // nodemailer's own default when unset
+}
+
+function parseHeadersClient(raw?: string): Record<string, string> {
+  const headers: Record<string, string> = {}
+  if (!raw) return headers
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const idx = trimmed.indexOf(':')
+    if (idx === -1) continue
+    const name = trimmed.slice(0, idx).trim()
+    const value = trimmed.slice(idx + 1).trim()
+    if (name) headers[name] = value
+  }
+  return headers
+}
+
+const previewRawSource = computed(() => {
+  const encoding = form.encoding || 'quoted-printable'
+  const fromAddress = form.fromOverride?.trim() || 'sender@example.com'
+  const fromDisplay = form.fromName?.trim() ? `"${form.fromName}" <${fromAddress}>` : fromAddress
+
+  const headerLines: string[] = [
+    `From: ${fromDisplay}`,
+    `To: ${previewEmail.value}`,
+    `Subject: ${encodeHeaderValue(previewSubject.value)}`,
+    'MIME-Version: 1.0'
+  ]
+  for (const [name, value] of Object.entries(parseHeadersClient(form.headersRaw))) {
+    headerLines.push(`${name}: ${value}`)
+  }
+
+  const hasText = !!previewText.value
+  const hasHtml = !!previewHtml.value
+
+  if (hasText && hasHtml) {
+    const boundary = '----=_NextPart_Preview_0001'
+    headerLines.push(`Content-Type: multipart/alternative; boundary="${boundary}"`)
+    const body = [
+      `--${boundary}`,
+      'Content-Type: text/plain; charset=utf-8',
+      `Content-Transfer-Encoding: ${encoding}`,
+      '',
+      encodeBody(previewText.value, encoding),
+      '',
+      `--${boundary}`,
+      'Content-Type: text/html; charset=utf-8',
+      `Content-Transfer-Encoding: ${encoding}`,
+      '',
+      encodeBody(previewHtml.value, encoding),
+      '',
+      `--${boundary}--`
+    ].join('\r\n')
+    return `${headerLines.join('\r\n')}\r\n\r\n${body}`
+  }
+
+  const contentType = hasHtml ? 'text/html; charset=utf-8' : 'text/plain; charset=utf-8'
+  headerLines.push(`Content-Type: ${contentType}`)
+  headerLines.push(`Content-Transfer-Encoding: ${encoding}`)
+  const body = encodeBody(hasHtml ? previewHtml.value : previewText.value, encoding)
+  return `${headerLines.join('\r\n')}\r\n\r\n${body}`
+})
+
 // ---------- MTA VMTA sync (one relay identity per sender credential) ----------
 // PMTA's own vmta config is static (no per-message credential rotation), so
 // each active credential in the selected sender list needs its own matching
@@ -937,16 +1060,6 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
 
     <!-- Message -->
     <SectionCard title="4. Message">
-      <template #header-extra>
-        <UButton
-          icon="i-lucide-eye"
-          variant="subtle"
-          size="xs"
-          @click="previewOpen = true"
-        >
-          Preview
-        </UButton>
-      </template>
       <div class="flex flex-col gap-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <UFormField
@@ -1050,6 +1163,16 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
             {{ tag.label }}
           </UButton>
         </div>
+
+        <UButton
+          icon="i-lucide-eye"
+          variant="subtle"
+          size="sm"
+          block
+          @click="previewOpen = true"
+        >
+          Preview message
+        </UButton>
 
         <div class="flex flex-col gap-3 pt-2 border-t border-default">
           <UFormField
@@ -1561,16 +1684,27 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
             <p class="text-sm text-muted">
               Subject: <span class="font-medium text-default">{{ previewSubject }}</span>
             </p>
-            <UTabs
-              v-if="activeTab === 'html'"
-              v-model="previewDevice"
-              :items="[{ label: 'Desktop', value: 'desktop', icon: 'i-lucide-monitor' }, { label: 'Mobile', value: 'mobile', icon: 'i-lucide-smartphone' }]"
-              size="xs"
-            />
+            <div class="flex items-center gap-2 shrink-0">
+              <UTabs
+                v-if="!viewSource && activeTab === 'html'"
+                v-model="previewDevice"
+                :items="[{ label: 'Desktop', value: 'desktop', icon: 'i-lucide-monitor' }, { label: 'Mobile', value: 'mobile', icon: 'i-lucide-smartphone' }]"
+                size="xs"
+              />
+              <UButton
+                :icon="viewSource ? 'i-lucide-eye' : 'i-lucide-code'"
+                size="xs"
+                variant="soft"
+                color="neutral"
+                @click="viewSource = !viewSource"
+              >
+                {{ viewSource ? 'Rendered view' : 'View source' }}
+              </UButton>
+            </div>
           </div>
 
           <div
-            v-if="activeTab === 'html' && (form.trackOpens || form.trackClicks)"
+            v-if="!viewSource && activeTab === 'html' && (form.trackOpens || form.trackClicks)"
             class="flex flex-wrap items-center gap-2"
           >
             <UBadge
@@ -1593,8 +1727,15 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
             </UBadge>
           </div>
 
+          <template v-if="viewSource">
+            <p class="text-xs text-muted">
+              Simulated raw MIME source — headers and body encoded per the campaign's Content-Transfer-Encoding setting ({{ form.encoding || 'quoted-printable (default)' }}). Approximate; the real sent message may differ slightly in exact formatting.
+            </p>
+            <pre class="whitespace-pre-wrap break-all font-mono text-xs max-h-[500px] overflow-y-auto rounded-md border border-default bg-elevated/50 p-3">{{ previewRawSource }}</pre>
+          </template>
+
           <pre
-            v-if="activeTab === 'text'"
+            v-else-if="activeTab === 'text'"
             class="whitespace-pre-wrap font-mono text-sm max-h-[500px] overflow-y-auto rounded-md border border-default bg-elevated/50 p-3"
           >{{ previewText }}</pre>
 
