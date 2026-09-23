@@ -173,7 +173,7 @@ const columns: TableColumn<ListRow>[] = [
               placeholder="e.g. Newsletter subscribers"
             />
           </UFormField>
-          <UFormField label="Recipients (optional)" hint="One email per line, or paste CSV content">
+          <UFormField label="Recipients (optional)" hint="One email per line, or CSV with an optional second name column">
             <UTextarea
               v-model="newContent"
               class="w-full"

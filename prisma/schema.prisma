@@ -25,6 +25,10 @@ model ListRecipient {
   id        Int      @id @default(autoincrement())
   listId    Int
   email     String
+  // Optional, from an optional second column in the uploaded CSV — powers
+  // the {{recipient_name}} merge tag. Not required; falls back to an empty
+  // string at send time if unset.
+  name      String?
   createdAt DateTime @default(now())
   list      List     @relation(fields: [listId], references: [id], onDelete: Cascade)
 

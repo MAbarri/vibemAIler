@@ -28,6 +28,7 @@ export default defineEventHandler(async (event) => {
     recipients: recipients.map(r => ({
       id: r.id,
       email: r.email,
+      name: r.name,
       opened: r.opened,
       openedAt: r.openedAt,
       openCount: r.openCount,

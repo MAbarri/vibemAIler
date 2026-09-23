@@ -8,6 +8,7 @@ const toast = useToast()
 interface RecipientRow {
   id: number
   email: string
+  name: string | null
   opened: boolean
   openedAt: string | null
   openCount: number
@@ -126,6 +127,7 @@ async function confirmDeleteRecipient() {
 
 const columns: TableColumn<RecipientRow>[] = [
   { accessorKey: 'email', header: 'Email' },
+  { accessorKey: 'name', header: 'Name' },
   { id: 'engagement', header: 'Engagement' },
   { id: 'actions', header: '' }
 ]
@@ -173,7 +175,7 @@ const columns: TableColumn<RecipientRow>[] = [
 
         <UFormField
           label="Upload more recipients"
-          hint="CSV or plain text, one email per line"
+          hint="CSV or plain text: email, optional name (e.g. jane@example.com, Jane Doe)"
         >
           <div class="flex gap-2 items-center">
             <UFileUpload

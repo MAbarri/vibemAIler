@@ -39,6 +39,26 @@ export function parseEmailList(content: string): string[] {
   return emails
 }
 
+export interface ParsedRecipient {
+  email: string
+  name?: string
+}
+
+/** Parses an "email,name" (name column optional) recipients CSV. Skips an
+ * optional header row. Column order matches parseCredentials' precedent of
+ * reading fixed positional columns rather than requiring a header. */
+export function parseRecipients(content: string): ParsedRecipient[] {
+  const recipients: ParsedRecipient[] = []
+  for (const line of rawLines(content)) {
+    const cols = splitLine(line)
+    const email = (cols[0] || '').replace(/^["']|["']$/g, '')
+    if (!EMAIL_RE.test(email)) continue // skips header rows like "email,name"
+    const name = (cols[1] || '').replace(/^["']|["']$/g, '').trim()
+    recipients.push(name ? { email, name } : { email })
+  }
+  return recipients
+}
+
 export interface ParsedCredential {
   email: string
   username: string

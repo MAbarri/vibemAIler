@@ -1,4 +1,4 @@
-import { parseEmailList, chunk } from '../../utils/csv'
+import { parseRecipients, chunk } from '../../utils/csv'
 
 export default defineEventHandler(async (event) => {
   const body = await readBody<{ name?: string, content?: string }>(event)
@@ -9,10 +9,10 @@ export default defineEventHandler(async (event) => {
 
   let inserted = 0
   if (body.content && body.content.trim()) {
-    const emails = parseEmailList(body.content)
-    for (const batch of chunk(emails, 5000)) {
+    const recipients = parseRecipients(body.content)
+    for (const batch of chunk(recipients, 5000)) {
       const result = await prisma.listRecipient.createMany({
-        data: batch.map(email => ({ listId: list.id, email })),
+        data: batch.map(r => ({ listId: list.id, email: r.email, ...(r.name ? { name: r.name } : {}) })),
         // The pasted content itself could contain a duplicate line — skip
         // rather than error, consistent with the CSV upload endpoint.
         skipDuplicates: true

@@ -72,11 +72,12 @@ export function parseHeaders(raw?: string): Record<string, string> {
   return headers
 }
 
-export async function sendOne({ smtp, credential, from, to, subject, text, html, encoding, headers, links }: {
+export async function sendOne({ smtp, credential, from, to, name, subject, text, html, encoding, headers, links }: {
   smtp: SmtpSettings
   credential: SendCredential
   from: string
   to: string
+  name?: string
   subject?: string
   text?: string
   html?: string
@@ -97,13 +98,13 @@ export async function sendOne({ smtp, credential, from, to, subject, text, html,
   const mail: Record<string, unknown> = {
     from,
     to,
-    subject: applyPlaceholders(subject, to, links),
+    subject: applyPlaceholders(subject, to, links, name),
     headers
   }
 
   if (encoding) mail.encoding = encoding
-  if (text) mail.text = applyPlaceholders(text, to, links)
-  if (html) mail.html = applyPlaceholders(html, to, links)
+  if (text) mail.text = applyPlaceholders(text, to, links, name)
+  if (html) mail.html = applyPlaceholders(html, to, links, name)
 
   return transporter.sendMail(mail)
 }

@@ -7,6 +7,7 @@ export default defineEventHandler(async (event) => {
   const id = Number(getRouterParam(event, 'id'))
   const body = await readBody<{
     to?: string
+    name?: string
     credentialId?: number
     settingsOverride?: Record<string, unknown>
   }>(event)
@@ -86,6 +87,7 @@ export default defineEventHandler(async (event) => {
       credential: { email: cred.email, pass: cred.password },
       from,
       to: body.to,
+      name: body.name,
       subject: settings.subject || '(no subject)',
       text: settings.text,
       html: settings.html,

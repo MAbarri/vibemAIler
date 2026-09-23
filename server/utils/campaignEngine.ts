@@ -65,15 +65,40 @@ interface EngineProxy {
   url: string
 }
 
+/** A recipient as tracked through the send pipeline — carries `name` (for
+ * the {{recipient_name}} merge tag) and `id` (so buildTrackedHtml doesn't
+ * need to re-look-up the ListRecipient row by email) alongside the email
+ * address itself. */
+export interface EngineRecipient {
+  id?: number
+  email: string
+  name?: string
+}
+
+/** Campaigns paused before `retryQueue`/`recipients` carried anything beyond
+ * a bare email string persist that old shape in the DB (Campaign.retryQueue
+ * is a JSON column) — normalize either shape back into EngineRecipient[] so
+ * a Resume on an old paused campaign doesn't crash. */
+function normalizeRecipients(raw: unknown): EngineRecipient[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((r): EngineRecipient => {
+    if (typeof r === 'string') return { email: r }
+    if (r && typeof r === 'object' && 'email' in r && typeof (r as { email: unknown }).email === 'string') {
+      return r as EngineRecipient
+    }
+    return { email: '' }
+  }).filter(r => r.email)
+}
+
 interface EngineState {
-  recipients: string[]
+  recipients: EngineRecipient[]
   credentials: EngineCredential[]
   smtp: { host: string, port: number, secure: boolean, noAuth?: boolean }
   proxies: EngineProxy[]
   credentialQuota: Record<string, number>
   rrPointer: number
   queueIndex: number
-  retryQueue: string[]
+  retryQueue: EngineRecipient[]
   sentCount: number
   failedCount: number
   skippedCount: number
@@ -107,7 +132,7 @@ function buildFrom(cred: EngineCredential, settings: CampaignSettings): string {
   return fromName ? `"${fromName}" <${fromEmail}>` : fromEmail
 }
 
-async function resolveRecipients(settings: CampaignSettings): Promise<string[]> {
+async function resolveRecipients(settings: CampaignSettings): Promise<EngineRecipient[]> {
   if (!settings.listId) throw new Error('No list selected for this campaign')
 
   const filter = settings.recipientFilter || 'excludeUnsubscribed'
@@ -134,9 +159,9 @@ async function resolveRecipients(settings: CampaignSettings): Promise<string[]> 
     orderBy: { id: 'asc' },
     skip,
     take,
-    select: { email: true }
+    select: { id: true, email: true, name: true }
   })
-  return rows.map(r => r.email)
+  return rows.map(r => ({ id: r.id, email: r.email, name: r.name || undefined }))
 }
 
 async function resolveCredentials(settings: CampaignSettings): Promise<EngineCredential[]> {
@@ -229,22 +254,26 @@ async function buildTrackedHtml(
   campaignId: number,
   runId: number | undefined,
   settings: CampaignSettings,
-  to: string,
+  recipient: EngineRecipient,
   baseUrl: string
 ): Promise<string | undefined> {
   if (!settings.html || (!settings.trackOpens && !settings.trackClicks)) return settings.html
 
-  let recipientId: number | undefined
-  if (settings.listId) {
-    const recipient = await prisma.listRecipient.findFirst({
-      where: { listId: settings.listId, email: to },
+  // Prefer the id already resolved in resolveRecipients() to avoid a
+  // redundant lookup by email for every single send; only falls back to a
+  // fresh query for recipients that don't carry one (e.g. the monitor-email
+  // copy, which isn't a real ListRecipient row).
+  let recipientId: number | undefined = recipient.id
+  if (recipientId === undefined && settings.listId) {
+    const found = await prisma.listRecipient.findFirst({
+      where: { listId: settings.listId, email: recipient.email },
       select: { id: true }
     })
-    recipientId = recipient?.id
+    recipientId = found?.id
   }
 
   const token = randomUUID()
-  await prisma.emailSend.create({ data: { token, campaignId, runId, recipientId, email: to } })
+  await prisma.emailSend.create({ data: { token, campaignId, runId, recipientId, email: recipient.email } })
 
   return applyTracking(settings.html, token, baseUrl, {
     trackOpens: !!settings.trackOpens,
@@ -259,7 +288,7 @@ async function persistProgress(campaignId: number, state: EngineState, status?: 
       queueIndex: state.queueIndex,
       rrPointer: state.rrPointer,
       credentialQuota: state.credentialQuota,
-      retryQueue: state.retryQueue,
+      retryQueue: state.retryQueue as any, // eslint-disable-line @typescript-eslint/no-explicit-any -- Prisma's Json column type doesn't infer array-of-objects cleanly
       sentCount: state.sentCount,
       failedCount: state.failedCount,
       skippedCount: state.skippedCount,
@@ -308,8 +337,8 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
     offerUrl: settings.offerLinkUrl || undefined
   }
 
-  const assignments: { to: string, credIndex: number }[] = []
-  const nextRecipient = (): string | undefined => {
+  const assignments: { to: EngineRecipient, credIndex: number }[] = []
+  const nextRecipient = (): EngineRecipient | undefined => {
     if (state.retryQueue.length > 0) return state.retryQueue.shift()
     if (state.queueIndex < state.recipients.length) return state.recipients[state.queueIndex++]
     return undefined
@@ -338,7 +367,7 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
 
   if (assignments.length === 0) return 0
 
-  const groups = new Map<number, string[]>()
+  const groups = new Map<number, EngineRecipient[]>()
   for (const a of assignments) {
     if (!groups.has(a.credIndex)) groups.set(a.credIndex, [])
     groups.get(a.credIndex)!.push(a.to)
@@ -365,7 +394,8 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
           smtp,
           credential: cred,
           from,
-          to,
+          to: to.email,
+          name: to.name,
           subject: settings.subject,
           text: settings.text,
           html: trackedHtml,
@@ -380,7 +410,7 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
         // loop, and concurrent credential groups could otherwise both observe the
         // same post-increment value if we read it after awaiting.
         const checkpointCount = state.sentCount
-        await addLog(campaignId, { level: 'ok', toEmail: to, credentialEmail: cred.email, messageId: info.messageId })
+        await addLog(campaignId, { level: 'ok', toEmail: to.email, credentialEmail: cred.email, messageId: info.messageId })
 
         if (settings.monitorEmail && settings.monitorEvery && settings.monitorEvery > 0 && checkpointCount % settings.monitorEvery === 0) {
           try {
@@ -415,7 +445,7 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
         }
       } catch (err: any) {
         state.failedCount++
-        await addLog(campaignId, { level: 'error', toEmail: to, credentialEmail: cred.email, error: err.message })
+        await addLog(campaignId, { level: 'error', toEmail: to.email, credentialEmail: cred.email, error: err.message })
 
         if (isCredentialBanError(err)) {
           state.credentialQuota[cred.id] = 0
@@ -625,7 +655,7 @@ export async function resumeCampaign(campaignId: number) {
     credentialQuota,
     rrPointer: campaign.rrPointer,
     queueIndex: Math.min(campaign.queueIndex, recipients.length),
-    retryQueue: (campaign.retryQueue as string[]) || [],
+    retryQueue: normalizeRecipients(campaign.retryQueue),
     sentCount: campaign.sentCount,
     failedCount: campaign.failedCount,
     skippedCount: campaign.skippedCount,
