@@ -45,11 +45,28 @@ export function rewriteLocationHeader(location: string, proxyBase: string, upstr
  * trailing slash. PMTA's built-in web monitor is a fairly simple, old-school
  * server-rendered HTML UI (no SPA routing/client-side asset bundling), so
  * this covers it without needing a full HTML parser.
+ *
+ * Handles both quoted (href="/foo") and unquoted (href=/foo) attribute
+ * values — PMTA's own monitor emits its "Home" nav link completely
+ * unquoted as a bare `href=/`, which a quote-requiring regex would miss
+ * entirely (an absolute "/" href also isn't fixed by the injected <base>
+ * tag below, since <base> only affects *relative* URL resolution — a
+ * leading "/" always resolves against the document origin's actual root
+ * regardless of <base>). Missing this one rewrite meant clicking "Home"
+ * inside the iframe navigated it to this app's own root instead of back to
+ * the proxied PMTA monitor.
  */
 export function rewriteHtml(html: string, proxyBase: string): string {
   let out = html.replace(
-    /(href|src|action)=(["'])\/(?!\/)/gi,
-    (_match, attr: string, quote: string) => `${attr}=${quote}${proxyBase}/`
+    /(href|src|action)=("([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (match: string, attr: string, _whole: string, dq?: string, sq?: string, unquoted?: string) => {
+      const value = dq ?? sq ?? unquoted
+      if (value === undefined || !value.startsWith('/') || value.startsWith('//')) return match
+      const rewritten = `${proxyBase}${value}`
+      if (dq !== undefined) return `${attr}="${rewritten}"`
+      if (sq !== undefined) return `${attr}='${rewritten}'`
+      return `${attr}=${rewritten}`
+    }
   )
 
   const baseTag = `<base href="${proxyBase}/">`
