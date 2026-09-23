@@ -146,23 +146,46 @@ onUnmounted(() => {
 
 const pmtaBaseUrl = computed(() => server.value ? `/api/mta-servers/${server.value.id}/proxy/` : '')
 
-// The iframe's actual src includes a cache-busting timestamp so we can
-// force a real reload on an interval — relying on re-assigning the exact
-// same src string doesn't reliably reload an <iframe> across browsers, and
-// we can't be sure PMTA's own monitor page refreshes itself (it may, via
-// an old-school <meta http-equiv="refresh">, but there's no way to confirm
-// that from here, and if any of its status data is instead pulled in via
-// JS to a root-relative path we can't rewrite, it wouldn't update without
-// a real outer reload anyway).
-const monitorReloadKey = ref(0)
-const pmtaUrl = computed(() => pmtaBaseUrl.value ? `${pmtaBaseUrl.value}?_=${monitorReloadKey.value}` : '')
+// The very first load uses this src directly. After that, auto-refresh and
+// the restart/clear-queue buttons all go through reloadMonitorIframe()
+// instead of touching this — see the comment there for why.
+const pmtaUrl = computed(() => pmtaBaseUrl.value ? `${pmtaBaseUrl.value}?_=${Date.now()}` : '')
+
+const monitorIframeRef = useTemplateRef('monitorIframeRef')
+
+// Reloads whatever page the iframe is CURRENTLY showing (e.g. PMTA's
+// "Queues" tab, if the operator navigated there), rather than resetting it
+// back to the monitor's root page. Earlier versions of this instead
+// reassigned the iframe's `:src` binding on every refresh tick, which
+// forced a hard navigation back to the proxy root every time — meaning any
+// in-iframe navigation the operator did (clicking Status/Queues/Domains/
+// etc — all real page loads, not client-side routing, since PMTA's monitor
+// is an old-school server-rendered app) got silently undone within one
+// refresh interval. Since the proxy serves PMTA same-origin (under our own
+// app's own domain — see server/utils/mtaServerProxy.ts), the iframe's
+// contentWindow is fully accessible (no cross-origin restriction), so we
+// can reload its actual current location directly instead.
+function reloadMonitorIframe() {
+  const iframe = monitorIframeRef.value
+  const win = iframe?.contentWindow
+  if (!win) return
+  try {
+    const url = new URL(win.location.href)
+    url.searchParams.set('_', String(Date.now()))
+    win.location.href = url.toString()
+  } catch {
+    // Cross-origin or otherwise inaccessible (shouldn't happen given the
+    // same-origin proxy, but fall back to a plain reload rather than
+    // silently doing nothing) — this only re-fetches whatever's already
+    // loaded, so it won't reset navigation either.
+    win.location.reload()
+  }
+}
 
 let monitorReloadTimer: ReturnType<typeof setInterval> | undefined
 function startMonitorAutoReload() {
   if (monitorReloadTimer) return
-  monitorReloadTimer = setInterval(() => {
-    monitorReloadKey.value++
-  }, 5000)
+  monitorReloadTimer = setInterval(reloadMonitorIframe, 5000)
 }
 function stopMonitorAutoReload() {
   if (monitorReloadTimer) {
@@ -183,7 +206,7 @@ async function restartPmta() {
   try {
     await $fetch(`/api/mta-servers/${id.value}/restart-pmta`, { method: 'POST' })
     toast.add({ title: 'pmta restarted', color: 'success' })
-    monitorReloadKey.value++
+    reloadMonitorIframe()
   } catch (err: any) {
     toast.add({ title: 'Failed to restart pmta', description: err?.data?.statusMessage, color: 'error' })
   } finally {
@@ -197,7 +220,7 @@ async function restartPmtaHttp() {
   try {
     await $fetch(`/api/mta-servers/${id.value}/restart-pmtahttp`, { method: 'POST' })
     toast.add({ title: 'pmtahttp restarted', color: 'success' })
-    monitorReloadKey.value++
+    reloadMonitorIframe()
   } catch (err: any) {
     toast.add({ title: 'Failed to restart pmtahttp', description: err?.data?.statusMessage, color: 'error' })
   } finally {
@@ -211,7 +234,7 @@ async function clearQueue() {
   try {
     await $fetch(`/api/mta-servers/${id.value}/clear-queue`, { method: 'POST' })
     toast.add({ title: 'Queue cleared', color: 'success' })
-    monitorReloadKey.value++
+    reloadMonitorIframe()
   } catch (err: any) {
     toast.add({ title: 'Failed to clear queue', description: err?.data?.statusMessage, color: 'error' })
   } finally {
@@ -853,7 +876,7 @@ async function checkPtr(vmta: MtaVmtaData) {
               variant="ghost"
               color="neutral"
               size="xs"
-              @click="monitorReloadKey++"
+              @click="reloadMonitorIframe"
             >
               Refresh now
             </UButton>
@@ -903,6 +926,7 @@ async function checkPtr(vmta: MtaVmtaData) {
         Auto-refreshes every 5s.
       </p>
       <iframe
+        ref="monitorIframeRef"
         :src="pmtaUrl"
         class="w-full h-[720px] rounded-md border border-default"
       />

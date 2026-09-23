@@ -32,7 +32,11 @@ interface CampaignSettings {
   offerLinkUrl?: string
   offerLinkCloaking?: boolean
   sendVia?: 'smtp' | 'mta'
+  // Deprecated — superseded by mtaServerIds. Kept only so old saved
+  // campaigns still load correctly (see normalizedMtaServerIds).
   mtaServerId?: number | null
+  mtaServerIds?: number[]
+  mtaServerRotateEvery?: number
 }
 
 interface CampaignData {
@@ -123,7 +127,14 @@ const offerOptions = computed(() => (offers.value || []).map(o => ({ label: `${o
 const linkDomainOptions = computed(() => (linkDomains.value || []).map(d => ({ label: d.label ? `${d.domain} — ${d.label}` : d.domain, value: d.id })))
 const installedMtaServers = computed(() => (mtaServers.value || []).filter(s => s.status === 'installed'))
 const mtaServerOptions = computed(() => installedMtaServers.value.map(s => ({ label: `${s.name} (${s.host})`, value: s.id })))
-const selectedMtaServer = computed(() => installedMtaServers.value.find(s => s.id === form.mtaServerId))
+// Preserve the operator's chosen order (matches rotation order in
+// campaignEngine.ts), not whatever order the DB/select returned.
+const selectedMtaServers = computed(() => {
+  const ids = form.mtaServerIds || []
+  return ids
+    .map(sid => installedMtaServers.value.find(s => s.id === sid))
+    .filter((s): s is NonNullable<typeof s> => !!s)
+})
 
 const recipientFilterOptions = [
   { label: 'All', value: 'all' },
@@ -178,7 +189,9 @@ const form = reactive<CampaignSettings>({
   offerLinkUrl: '',
   offerLinkCloaking: true,
   sendVia: 'smtp',
-  mtaServerId: null
+  mtaServerId: null,
+  mtaServerIds: [],
+  mtaServerRotateEvery: 0
 })
 const nameEdit = ref('')
 
@@ -198,6 +211,11 @@ watch(() => campaign.value?.id, (newId, oldId) => {
   nameEdit.value = c.name
   Object.assign(form, c.settings)
   if (!form.proxyIds) form.proxyIds = []
+  // Old saved campaigns only have the deprecated singular mtaServerId —
+  // normalize to the array shape the rest of the editor now uses.
+  if (!Array.isArray(form.mtaServerIds) || form.mtaServerIds.length === 0) {
+    form.mtaServerIds = form.mtaServerId ? [form.mtaServerId] : []
+  }
 }, { immediate: true })
 
 const editable = computed(() => !['running', 'paused'].includes(campaign.value?.status || ''))
@@ -652,45 +670,63 @@ const previewRawSource = computed(() => {
   return `${headerLines.join('\r\n')}\r\n\r\n${body}`
 })
 
-// ---------- MTA VMTA sync (one relay identity per sender credential) ----------
+// ---------- MTA VMTA sync (one relay identity per sender credential, per server) ----------
 // PMTA's own vmta config is static (no per-message credential rotation), so
 // each active credential in the selected sender list needs its own matching
-// MtaVmta on the selected server — see
+// MtaVmta on *every* selected server — see
 // server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts. Campaigns
-// can't start until every active credential has one.
+// can't start until every active credential has one on each selected server.
 //
-// Status is computed server-side (a couple of COUNT queries) rather than by
-// fetching every credential/vmta to the client — sender lists here can have
-// thousands of rows, so shipping them all down just to compute a count
-// doesn't scale (and was the reason the very first version of this showed
-// a capped-at-50 status).
+// Status is computed server-side per server (a couple of COUNT queries)
+// rather than by fetching every credential/vmta to the client — sender
+// lists here can have thousands of rows, so shipping them all down just to
+// compute a count doesn't scale (and was the reason the very first version
+// of this showed a capped-at-50 status).
 
-const vmtaSyncStatus = ref<{ total: number, synced: number } | null>(null)
-async function refreshVmtaSyncStatus() {
-  vmtaSyncStatus.value = null
-  if (!form.mtaServerId || !form.senderListId) return
-  vmtaSyncStatus.value = await $fetch(`/api/mta-servers/${form.mtaServerId}/vmtas/sync-status`, {
+const vmtaSyncStatusByServer = reactive<Record<number, { total: number, synced: number }>>({})
+async function refreshVmtaSyncStatus(serverId: number) {
+  if (!form.senderListId) return
+  const status = await $fetch<{ total: number, synced: number }>(`/api/mta-servers/${serverId}/vmtas/sync-status`, {
     query: { senderListId: form.senderListId }
   })
+  vmtaSyncStatusByServer[serverId] = status
 }
-watch([() => form.mtaServerId, () => form.senderListId], refreshVmtaSyncStatus, { immediate: true })
+async function refreshAllVmtaSyncStatus() {
+  for (const key of Object.keys(vmtaSyncStatusByServer)) {
+    vmtaSyncStatusByServer[Number(key)] = { total: 0, synced: 0 }
+  }
+  if (!form.senderListId) return
+  await Promise.all((form.mtaServerIds || []).map(sid => refreshVmtaSyncStatus(sid)))
+}
+watch([() => form.mtaServerIds?.join(','), () => form.senderListId], refreshAllVmtaSyncStatus, { immediate: true })
 
-const syncedCount = computed(() => vmtaSyncStatus.value?.synced ?? 0)
-const totalActiveCount = computed(() => vmtaSyncStatus.value?.total ?? 0)
-const vmtasFullySynced = computed(() => totalActiveCount.value > 0 && syncedCount.value === totalActiveCount.value)
+function syncedCountFor(serverId: number) {
+  return vmtaSyncStatusByServer[serverId]?.synced ?? 0
+}
+function totalActiveCountFor(serverId: number) {
+  return vmtaSyncStatusByServer[serverId]?.total ?? 0
+}
+function isServerFullySynced(serverId: number) {
+  const total = totalActiveCountFor(serverId)
+  return total > 0 && syncedCountFor(serverId) === total
+}
+const vmtasFullySynced = computed(() => {
+  const ids = form.mtaServerIds || []
+  return ids.length > 0 && ids.every(isServerFullySynced)
+})
 
-const mtaModeIncomplete = computed(() => form.sendVia === 'mta' && (!form.mtaServerId || !form.senderListId || !vmtasFullySynced.value))
+const mtaModeIncomplete = computed(() => form.sendVia === 'mta' && ((form.mtaServerIds?.length ?? 0) === 0 || !form.senderListId || !vmtasFullySynced.value))
 
-const syncingVmtas = ref(false)
-async function syncMtaVmtas() {
-  if (!form.mtaServerId || !form.senderListId) return
-  syncingVmtas.value = true
+const syncingVmtaServerId = ref<number | null>(null)
+async function syncMtaVmtas(serverId: number) {
+  if (!form.senderListId) return
+  syncingVmtaServerId.value = serverId
   try {
-    const res = await $fetch<{ created: number, removed: number, applyError?: string }>(`/api/mta-servers/${form.mtaServerId}/vmtas/sync-sender-list`, {
+    const res = await $fetch<{ created: number, removed: number, applyError?: string }>(`/api/mta-servers/${serverId}/vmtas/sync-sender-list`, {
       method: 'POST',
       body: { senderListId: form.senderListId }
     })
-    await refreshVmtaSyncStatus()
+    await refreshVmtaSyncStatus(serverId)
     if (res.applyError) {
       toast.add({ title: `Synced (+${res.created}/-${res.removed}), but failed to apply`, description: res.applyError, color: 'warning' })
     } else {
@@ -699,7 +735,7 @@ async function syncMtaVmtas() {
   } catch (err: any) {
     toast.add({ title: 'Sync failed', description: err?.data?.statusMessage, color: 'error' })
   } finally {
-    syncingVmtas.value = false
+    syncingVmtaServerId.value = null
   }
 }
 
@@ -707,9 +743,9 @@ async function syncMtaVmtas() {
 
 // This app relays through PMTA unauthenticated, trusted purely by source IP
 // (see MtaServer.trustedRelayIps / server/utils/mtaServerInstall.ts) — so
-// whenever an MTA server is selected, check whether *this app server's*
-// outbound IP (not the browser's) is already on that server's trusted list,
-// and offer a one-click fix if not.
+// whenever MTA servers are selected, check whether *this app server's*
+// outbound IP (not the browser's) is already on each selected server's
+// trusted list, and offer a one-click fix per server if not.
 const myIp = ref<string | null>(null)
 const checkingTrust = ref(false)
 async function detectMyIp() {
@@ -724,25 +760,25 @@ async function detectMyIp() {
   }
 }
 
-const relayIpTrusted = computed(() => {
-  if (!selectedMtaServer.value || !myIp.value) return true // unknown yet — don't warn prematurely
-  const trusted = selectedMtaServer.value.trustedRelayIps
+function isServerTrusted(server: { trustedRelayIps: string }) {
+  if (!myIp.value) return true // unknown yet — don't warn prematurely
+  const trusted = server.trustedRelayIps
     .split(/[\n,]/)
     .map(s => s.trim())
     .filter(Boolean)
   return trusted.includes(myIp.value)
-})
+}
 
-watch(() => form.mtaServerId, (mtaServerId) => {
-  if (mtaServerId && !myIp.value) detectMyIp()
+watch(() => form.mtaServerIds?.length, (count) => {
+  if (count && !myIp.value) detectMyIp()
 }, { immediate: true })
 
-const addingTrustedIp = ref(false)
-async function addTrustedIp() {
-  if (!form.mtaServerId || !myIp.value) return
-  addingTrustedIp.value = true
+const addingTrustedIpServerId = ref<number | null>(null)
+async function addTrustedIp(serverId: number) {
+  if (!myIp.value) return
+  addingTrustedIpServerId.value = serverId
   try {
-    await $fetch(`/api/mta-servers/${form.mtaServerId}/trusted-ips`, {
+    await $fetch(`/api/mta-servers/${serverId}/trusted-ips`, {
       method: 'POST',
       body: { ip: myIp.value }
     })
@@ -751,75 +787,96 @@ async function addTrustedIp() {
   } catch (err: any) {
     toast.add({ title: 'Failed to add trusted IP', description: err?.data?.statusMessage, color: 'error' })
   } finally {
-    addingTrustedIp.value = false
+    addingTrustedIpServerId.value = null
   }
 }
 
 // ---------- MTA monitor preview ----------
+// One iframe per selected+installed server. Auto-refresh reloads whatever
+// page the iframe is CURRENTLY showing (not the monitor's root) so
+// navigating PMTA's own tabs (Status/Queues/etc — real page loads, since
+// its monitor is old-school server-rendered, not a SPA) survives across
+// refreshes — see the identical fix + full rationale in
+// app/pages/mta-servers/[id].vue.
 
-const mtaMonitorRefreshCounter = ref(0)
+const monitorIframeRefs = new Map<number, HTMLIFrameElement>()
+function setMonitorIframeRef(serverId: number, el: Element | null) {
+  if (el) monitorIframeRefs.set(serverId, el as HTMLIFrameElement)
+  else monitorIframeRefs.delete(serverId)
+}
+function monitorUrlFor(serverId: number) {
+  return `/api/mta-servers/${serverId}/proxy/?_=${Date.now()}`
+}
+function reloadMonitorIframe(serverId: number) {
+  const win = monitorIframeRefs.get(serverId)?.contentWindow
+  if (!win) return
+  try {
+    const url = new URL(win.location.href)
+    url.searchParams.set('_', String(Date.now()))
+    win.location.href = url.toString()
+  } catch {
+    win.location.reload()
+  }
+}
+function reloadAllMonitorIframes() {
+  for (const serverId of monitorIframeRefs.keys()) reloadMonitorIframe(serverId)
+}
+
 let mtaMonitorTimer: ReturnType<typeof setInterval> | undefined
-watch(() => form.mtaServerId, (mtaServerId) => {
+watch(() => form.mtaServerIds?.length, (count) => {
   if (mtaMonitorTimer) {
     clearInterval(mtaMonitorTimer)
     mtaMonitorTimer = undefined
   }
-  if (mtaServerId) {
-    mtaMonitorTimer = setInterval(() => {
-      mtaMonitorRefreshCounter.value++
-    }, 5000)
+  if (count) {
+    mtaMonitorTimer = setInterval(reloadAllMonitorIframes, 5000)
   }
 }, { immediate: true })
 onUnmounted(() => {
   if (mtaMonitorTimer) clearInterval(mtaMonitorTimer)
 })
 
-const restartingPmta = ref(false)
-async function restartPmta() {
-  if (!form.mtaServerId) return
-  restartingPmta.value = true
+const restartingPmtaServerId = ref<number | null>(null)
+async function restartPmta(serverId: number) {
+  restartingPmtaServerId.value = serverId
   try {
-    await $fetch(`/api/mta-servers/${form.mtaServerId}/restart-pmta`, { method: 'POST' })
+    await $fetch(`/api/mta-servers/${serverId}/restart-pmta`, { method: 'POST' })
     toast.add({ title: 'pmta restarted', color: 'success' })
-    mtaMonitorRefreshCounter.value++
+    reloadMonitorIframe(serverId)
   } catch (err: any) {
     toast.add({ title: 'Failed to restart pmta', description: err?.data?.statusMessage, color: 'error' })
   } finally {
-    restartingPmta.value = false
+    restartingPmtaServerId.value = null
   }
 }
 
-const restartingPmtaHttp = ref(false)
-async function restartPmtaHttp() {
-  if (!form.mtaServerId) return
-  restartingPmtaHttp.value = true
+const restartingPmtaHttpServerId = ref<number | null>(null)
+async function restartPmtaHttp(serverId: number) {
+  restartingPmtaHttpServerId.value = serverId
   try {
-    await $fetch(`/api/mta-servers/${form.mtaServerId}/restart-pmtahttp`, { method: 'POST' })
+    await $fetch(`/api/mta-servers/${serverId}/restart-pmtahttp`, { method: 'POST' })
     toast.add({ title: 'pmtahttp restarted', color: 'success' })
-    mtaMonitorRefreshCounter.value++
+    reloadMonitorIframe(serverId)
   } catch (err: any) {
     toast.add({ title: 'Failed to restart pmtahttp', description: err?.data?.statusMessage, color: 'error' })
   } finally {
-    restartingPmtaHttp.value = false
+    restartingPmtaHttpServerId.value = null
   }
 }
 
-const clearingQueue = ref(false)
-async function clearQueue() {
-  if (!form.mtaServerId) return
-  clearingQueue.value = true
+const clearingQueueServerId = ref<number | null>(null)
+async function clearQueue(serverId: number) {
+  clearingQueueServerId.value = serverId
   try {
-    await $fetch(`/api/mta-servers/${form.mtaServerId}/clear-queue`, { method: 'POST' })
+    await $fetch(`/api/mta-servers/${serverId}/clear-queue`, { method: 'POST' })
     toast.add({ title: 'Queue cleared', color: 'success' })
-    mtaMonitorRefreshCounter.value++
+    reloadMonitorIframe(serverId)
   } catch (err: any) {
     toast.add({ title: 'Failed to clear queue', description: err?.data?.statusMessage, color: 'error' })
   } finally {
-    clearingQueue.value = false
+    clearingQueueServerId.value = null
   }
 }
-
-const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form.mtaServerId}/proxy/?_=${mtaMonitorRefreshCounter.value}` : '')
 </script>
 
 <template>
@@ -1261,17 +1318,18 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
 
           <template v-if="form.sendVia === 'mta'">
             <UFormField
-              label="MTA Server"
-              class="max-w-sm"
+              label="MTA Servers"
+              hint="select 2+ to rotate between them"
+              class="max-w-lg"
             >
               <USelectMenu
-                :model-value="form.mtaServerId ?? undefined"
+                v-model="form.mtaServerIds"
                 :items="mtaServerOptions"
                 value-key="value"
+                multiple
                 :disabled="!editable"
                 class="w-full"
-                placeholder="Select an installed MTA server"
-                @update:model-value="(v) => { form.mtaServerId = v ?? null; myIp = null }"
+                placeholder="Select installed MTA server(s)"
               />
               <p
                 v-if="mtaServerOptions.length === 0"
@@ -1282,49 +1340,66 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
             </UFormField>
 
             <UFormField
-              v-if="form.mtaServerId && form.senderListId"
-              label="VMTA sync"
-              hint="PMTA can't rotate credentials on its own — each active sender credential needs its own relay identity (VMTA) on this server"
+              v-if="(form.mtaServerIds?.length ?? 0) > 1"
+              label="Rotate every N sends"
+              hint="switches to the next MTA server in the list after this many total successful sends"
+              class="max-w-xs"
             >
-              <div class="flex items-center gap-3">
+              <UInput
+                v-model.number="form.mtaServerRotateEvery"
+                type="number"
+                min="1"
+                :disabled="!editable"
+                class="w-full"
+              />
+            </UFormField>
+
+            <div
+              v-if="selectedMtaServers.length > 0 && form.senderListId"
+              class="flex flex-col gap-2"
+            >
+              <p class="text-xs text-muted">
+                PMTA can't rotate credentials on its own — each active sender credential needs its own relay identity (VMTA) on every selected server.
+              </p>
+              <div
+                v-for="s in selectedMtaServers"
+                :key="s.id"
+                class="flex items-center gap-3"
+              >
+                <span class="text-sm font-medium w-40 truncate">{{ s.name }}</span>
                 <UBadge
-                  :color="vmtasFullySynced ? 'success' : 'warning'"
+                  :color="isServerFullySynced(s.id) ? 'success' : 'warning'"
                   variant="subtle"
                 >
-                  {{ syncedCount }} / {{ totalActiveCount }} synced
+                  {{ syncedCountFor(s.id) }} / {{ totalActiveCountFor(s.id) }} synced
                 </UBadge>
                 <UButton
                   size="xs"
-                  :color="vmtasFullySynced ? 'neutral' : 'primary'"
-                  :variant="vmtasFullySynced ? 'soft' : 'solid'"
-                  :loading="syncingVmtas"
-                  @click="syncMtaVmtas"
+                  :color="isServerFullySynced(s.id) ? 'neutral' : 'primary'"
+                  :variant="isServerFullySynced(s.id) ? 'soft' : 'solid'"
+                  :loading="syncingVmtaServerId === s.id"
+                  @click="syncMtaVmtas(s.id)"
                 >
                   Sync VMTAs
                 </UButton>
               </div>
-              <p
-                v-if="totalActiveCount === 0"
-                class="text-xs text-muted mt-1.5"
-              >
-                No active credentials in the selected sender list.
-              </p>
-            </UFormField>
+            </div>
 
             <UAlert
-              v-if="selectedMtaServer && !checkingTrust && !relayIpTrusted"
+              v-for="s in selectedMtaServers.filter(s => !checkingTrust && !isServerTrusted(s))"
+              :key="`trust-${s.id}`"
               icon="i-lucide-shield-alert"
               color="warning"
               variant="subtle"
-              :title="`This app's IP (${myIp}) isn't trusted by ${selectedMtaServer.name} yet`"
+              :title="`This app's IP (${myIp}) isn't trusted by ${s.name} yet`"
               description="Sends will be rejected until it's added to the server's trusted-relay list."
             >
               <template #actions>
                 <UButton
                   size="xs"
                   color="warning"
-                  :loading="addingTrustedIp"
-                  @click="addTrustedIp"
+                  :loading="addingTrustedIpServerId === s.id"
+                  @click="addTrustedIp(s.id)"
                 >
                   Add trusted IP
                 </UButton>
@@ -1332,56 +1407,74 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
             </UAlert>
 
             <div
-              v-if="selectedMtaServer"
-              class="flex flex-col gap-2"
+              v-if="selectedMtaServers.length > 0"
+              class="flex flex-wrap gap-4"
             >
-              <div class="flex items-center gap-2">
-                <UButton
-                  icon="i-lucide-refresh-cw"
-                  variant="ghost"
-                  color="neutral"
-                  size="xs"
-                  @click="mtaMonitorRefreshCounter++"
+              <div
+                v-for="s in selectedMtaServers"
+                :key="`monitor-${s.id}`"
+                class="flex flex-col gap-2"
+              >
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="text-sm font-medium">{{ s.name }}</span>
+                  <UButton
+                    icon="i-lucide-refresh-cw"
+                    variant="ghost"
+                    color="neutral"
+                    size="xs"
+                    @click="reloadMonitorIframe(s.id)"
+                  >
+                    Refresh
+                  </UButton>
+                  <UButton
+                    icon="i-lucide-power"
+                    variant="soft"
+                    color="warning"
+                    size="xs"
+                    :loading="restartingPmtaServerId === s.id"
+                    @click="restartPmta(s.id)"
+                  >
+                    Restart PMTA
+                  </UButton>
+                  <UButton
+                    icon="i-lucide-power"
+                    variant="soft"
+                    color="neutral"
+                    size="xs"
+                    :loading="restartingPmtaHttpServerId === s.id"
+                    @click="restartPmtaHttp(s.id)"
+                  >
+                    Restart Monitor
+                  </UButton>
+                  <UButton
+                    icon="i-lucide-trash-2"
+                    variant="soft"
+                    color="error"
+                    size="xs"
+                    :loading="clearingQueueServerId === s.id"
+                    @click="clearQueue(s.id)"
+                  >
+                    Clear Queue
+                  </UButton>
+                  <a
+                    :href="`/api/mta-servers/${s.id}/proxy/`"
+                    target="_blank"
+                    class="text-xs text-primary hover:underline"
+                  >
+                    Open in new tab
+                  </a>
+                </div>
+                <div
+                  class="rounded-md border border-default overflow-hidden"
+                  style="width: 650px; height: 400px;"
                 >
-                  Refresh
-                </UButton>
-                <UButton
-                  icon="i-lucide-power"
-                  variant="soft"
-                  color="warning"
-                  size="xs"
-                  :loading="restartingPmta"
-                  @click="restartPmta"
-                >
-                  Restart PMTA
-                </UButton>
-                <UButton
-                  icon="i-lucide-power"
-                  variant="soft"
-                  color="neutral"
-                  size="xs"
-                  :loading="restartingPmtaHttp"
-                  @click="restartPmtaHttp"
-                >
-                  Restart Monitor
-                </UButton>
-                <UButton
-                  icon="i-lucide-trash-2"
-                  variant="soft"
-                  color="error"
-                  size="xs"
-                  :loading="clearingQueue"
-                  @click="clearQueue"
-                >
-                  Clear Queue
-                </UButton>
-              </div>
-              <div class="rounded-md border border-default overflow-hidden">
-                <iframe
-                  :src="mtaMonitorUrl"
-                  class="w-full h-64"
-                  title="PMTA monitor"
-                />
+                  <iframe
+                    :ref="(el: Element | null) => setMonitorIframeRef(s.id, el)"
+                    :src="monitorUrlFor(s.id)"
+                    class="w-full h-full"
+                    :title="`PMTA monitor — ${s.name}`"
+                  />
+                </div>
               </div>
             </div>
           </template>

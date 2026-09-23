@@ -37,16 +37,25 @@ export interface CampaignSettings {
   linkDomainId?: number | null
   offerLinkSlug?: string
   offerLinkUrl?: string
-  // 'mta' relays through an installed MtaServer (PowerMTA) instead of
-  // connecting directly to the sender list's own SMTP host — the sender
+  // 'mta' relays through one or more installed MtaServers (PowerMTA) instead
+  // of connecting directly to the sender list's own SMTP host — the sender
   // list/credentials are still used for From-identity rotation/pacing (see
-  // resolveCredentials), only the actual SMTP connection+auth changes.
-  // Each credential must have a matching MtaVmta on that server (one VMTA
-  // per credential — see server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts)
-  // before a campaign can send this way; resolveCredentials looks these up
-  // and tags each one with its vmtaName.
+  // resolveCredentials), only the actual SMTP connection+auth changes. Each
+  // credential must have a matching MtaVmta on *every* selected server (one
+  // VMTA per credential per server — see
+  // server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts) before a
+  // campaign can send this way; resolveCredentials looks these up and tags
+  // each credential with its per-server vmtaName.
   sendVia?: 'smtp' | 'mta'
+  // Deprecated — superseded by mtaServerIds below, kept only so campaigns
+  // saved before multi-server support shipped keep working unchanged (see
+  // normalizeMtaServerIds()). Never written by the current editor UI.
   mtaServerId?: number | null
+  // Multiple servers rotate the same way proxies do (see pickProxyUrl) —
+  // every mtaServerRotateEvery successful sends, move to the next server in
+  // this list, independent of which credential happens to be sending.
+  mtaServerIds?: number[]
+  mtaServerRotateEvery?: number
 }
 
 interface EngineCredential {
@@ -54,15 +63,22 @@ interface EngineCredential {
   email: string
   pass: string
   displayName: string
-  // Set when sendVia === 'mta' — the name of this credential's matching
-  // MtaVmta, tagged onto each message it sends as an X-Virtual-MTA header
-  // so PMTA routes it through the right relay identity (see runOneBatch).
-  vmtaName?: string
+  // Set when sendVia === 'mta' — this credential's matching MtaVmta name on
+  // each selected server (keyed by MtaServer.id), tagged onto each message
+  // as an X-Virtual-MTA header so PMTA routes it through the right relay
+  // identity (see runOneBatch). A credential can have a different VMTA per
+  // server, since MtaVmta rows are unique per (mtaServerId, senderCredentialId).
+  vmtaNameByServer?: Record<number, string>
 }
 
 interface EngineProxy {
   id: number
   url: string
+}
+
+interface EngineMtaServer {
+  id: number
+  host: string
 }
 
 /** A recipient as tracked through the send pipeline — carries `name` (for
@@ -90,10 +106,25 @@ function normalizeRecipients(raw: unknown): EngineRecipient[] {
   }).filter(r => r.email)
 }
 
+/** Reads mtaServerIds (current shape) with a fallback to the deprecated
+ * singular mtaServerId, so campaigns saved before multi-server support
+ * shipped keep resolving to the one server they were already using. */
+function normalizeMtaServerIds(settings: CampaignSettings): number[] {
+  if (Array.isArray(settings.mtaServerIds) && settings.mtaServerIds.length > 0) return settings.mtaServerIds
+  if (settings.mtaServerId) return [settings.mtaServerId]
+  return []
+}
+
 interface EngineState {
   recipients: EngineRecipient[]
   credentials: EngineCredential[]
   smtp: { host: string, port: number, secure: boolean, noAuth?: boolean }
+  // Only populated when sendVia === 'mta' — the selected MTA servers, in the
+  // operator's chosen order (rotation order), resolved once at campaign
+  // start/resume. `state.smtp` is unused in this mode (host/port/etc are
+  // recomputed per-send from whichever server rotation picks — see
+  // resolveSendTarget in runOneBatch).
+  mtaServers: EngineMtaServer[]
   proxies: EngineProxy[]
   credentialQuota: Record<string, number>
   rrPointer: number
@@ -120,6 +151,18 @@ function pickProxyUrl(proxies: EngineProxy[], sentSoFar: number, rotateEvery?: n
   if (proxies.length === 1 || !rotateEvery || rotateEvery <= 0) return proxies[0]!.url
   const idx = Math.floor(sentSoFar / rotateEvery) % proxies.length
   return proxies[idx]!.url
+}
+
+/** Same rotation model as pickProxyUrl, applied to MTA servers instead —
+ * every rotateEvery successful sends, move to the next server in the
+ * operator's chosen list. Decoupled from which credential happens to be
+ * sending, and derived purely from state.sentCount so it survives
+ * pause/resume with no extra persisted state. */
+function pickMtaServer(servers: EngineMtaServer[], sentSoFar: number, rotateEvery?: number): EngineMtaServer | undefined {
+  if (servers.length === 0) return undefined
+  if (servers.length === 1 || !rotateEvery || rotateEvery <= 0) return servers[0]
+  const idx = Math.floor(sentSoFar / rotateEvery) % servers.length
+  return servers[idx]
 }
 
 function sleep(ms: number) {
@@ -178,43 +221,82 @@ async function resolveCredentials(settings: CampaignSettings): Promise<EngineCre
     return rows.map(r => ({ id: r.id, email: r.email, pass: r.password, displayName: r.displayName }))
   }
 
-  // Each credential needs its own matching VMTA on the selected MTA server
-  // (see server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts) — one
-  // relay identity per mailbox, since PMTA's own vmta config is static and
-  // can't rotate credentials the way this loop otherwise would. Bail out
-  // clearly (rather than silently sending some without the right header)
-  // if the sync hasn't been run/kept up to date.
-  if (!settings.mtaServerId) throw new Error('No MTA server selected for this campaign')
-  const vmtas = await prisma.mtaVmta.findMany({
-    where: { mtaServerId: settings.mtaServerId, senderCredentialId: { in: rows.map(r => r.id) } },
-    select: { senderCredentialId: true, name: true }
-  })
-  const vmtaNameByCredentialId = new Map(vmtas.map(v => [v.senderCredentialId!, v.name]))
+  // Each credential needs its own matching VMTA on *every* selected MTA
+  // server (see server/api/mta-servers/[id]/vmtas/sync-sender-list.post.ts)
+  // — one relay identity per mailbox per server, since PMTA's own vmta
+  // config is static and can't rotate credentials the way this loop
+  // otherwise would. Bail out clearly (rather than silently sending some
+  // without the right header) if any server hasn't been synced yet.
+  const serverIds = normalizeMtaServerIds(settings)
+  if (serverIds.length === 0) throw new Error('No MTA server selected for this campaign')
 
-  const missing = rows.filter(r => !vmtaNameByCredentialId.has(r.id))
+  const vmtas = await prisma.mtaVmta.findMany({
+    where: { mtaServerId: { in: serverIds }, senderCredentialId: { in: rows.map(r => r.id) } },
+    select: { senderCredentialId: true, mtaServerId: true, name: true }
+  })
+  const vmtaNameByCredential = new Map<number, Map<number, string>>()
+  for (const v of vmtas) {
+    if (!v.senderCredentialId) continue
+    if (!vmtaNameByCredential.has(v.senderCredentialId)) vmtaNameByCredential.set(v.senderCredentialId, new Map())
+    vmtaNameByCredential.get(v.senderCredentialId)!.set(v.mtaServerId, v.name)
+  }
+
+  const missing: string[] = []
+  for (const r of rows) {
+    const byServer = vmtaNameByCredential.get(r.id)
+    for (const serverId of serverIds) {
+      if (!byServer?.has(serverId)) missing.push(`${r.email} (server #${serverId})`)
+    }
+  }
   if (missing.length > 0) {
     throw new Error(
-      `${missing.length} of ${rows.length} sender credential(s) aren't configured as VMTAs yet on the selected MTA server `
+      `${missing.length} credential/server combination(s) aren't configured as VMTAs yet `
+      + `(${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ', ...' : ''}) `
       + '— use "Sync VMTAs" in the campaign editor first.'
     )
   }
 
-  return rows.map(r => ({ id: r.id, email: r.email, pass: r.password, displayName: r.displayName, vmtaName: vmtaNameByCredentialId.get(r.id) }))
+  return rows.map(r => ({
+    id: r.id,
+    email: r.email,
+    pass: r.password,
+    displayName: r.displayName,
+    vmtaNameByServer: Object.fromEntries(vmtaNameByCredential.get(r.id) || [])
+  }))
 }
 
 async function resolveSmtp(settings: CampaignSettings): Promise<{ host: string, port: number, secure: boolean, noAuth?: boolean }> {
-  if (settings.sendVia === 'mta') {
-    if (!settings.mtaServerId) throw new Error('No MTA server selected for this campaign')
-    const mtaServer = await prisma.mtaServer.findUnique({ where: { id: settings.mtaServerId } })
-    if (!mtaServer) throw new Error('Selected MTA server no longer exists')
-    if (mtaServer.status !== 'installed') throw new Error('Selected MTA server is not installed (PMTA isn\'t running on it yet)')
-    // No SMTP AUTH — PMTA trusts this app's IP instead (MtaServer.trustedRelayIps).
-    return { host: mtaServer.host, port: MTA_RELAY_PORT, secure: false, noAuth: true }
-  }
   if (!settings.senderListId) throw new Error('No sender list selected for this campaign')
   const senderList = await prisma.senderList.findUnique({ where: { id: settings.senderListId } })
   if (!senderList) throw new Error('Selected sender list no longer exists')
   return { host: senderList.smtpHost, port: senderList.smtpPort, secure: senderList.smtpSecure }
+}
+
+/** Resolves every selected MTA server (sendVia === 'mta' only), validating
+ * each one still exists and is fully installed (PMTA actually running) —
+ * bails out naming exactly which server(s) aren't ready rather than
+ * silently dropping them, since a partial rotation across only some of the
+ * operator's intended servers would be a silent behavior change, not a
+ * safe default. Preserves the operator's chosen order (mirrors
+ * resolveProxies) so rotation goes in the order they picked. */
+async function resolveMtaServers(settings: CampaignSettings): Promise<EngineMtaServer[]> {
+  const ids = normalizeMtaServerIds(settings)
+  if (ids.length === 0) throw new Error('No MTA server selected for this campaign')
+
+  const rows = await prisma.mtaServer.findMany({ where: { id: { in: ids } } })
+  const byId = new Map(rows.map(r => [r.id, r]))
+
+  const missing = ids.filter(id => !byId.has(id))
+  if (missing.length > 0) {
+    throw new Error(`Selected MTA server(s) no longer exist (id: ${missing.join(', ')})`)
+  }
+  const notInstalled = ids.filter(id => byId.get(id)!.status !== 'installed')
+  if (notInstalled.length > 0) {
+    const names = notInstalled.map(id => byId.get(id)!.name).join(', ')
+    throw new Error(`MTA server(s) not installed yet (PMTA isn't running): ${names}`)
+  }
+
+  return ids.map(id => ({ id, host: byId.get(id)!.host }))
 }
 
 async function resolveProxies(settings: CampaignSettings): Promise<EngineProxy[]> {
@@ -325,6 +407,30 @@ async function persistProgress(campaignId: number, state: EngineState, status?: 
  * Returns the number of recipients assigned in this wave (0 = stuck: no
  * credential has quota left).
  */
+/** Computes the actual SMTP target + (if relaying through an MTA server)
+ * which VMTA identity to tag this specific send with. Recomputed fresh for
+ * every send (not once per credential group) since MTA-server rotation is
+ * based on state.sentCount, decoupled from which credential/group is
+ * currently sending — a single credential's group can span a server
+ * rotation boundary mid-wave. */
+function resolveSendTarget(
+  state: EngineState,
+  settings: CampaignSettings,
+  cred: EngineCredential,
+  proxyUrl?: string
+): { smtp: { host: string, port: number, secure: boolean, noAuth?: boolean, proxy?: string }, vmtaName?: string } {
+  if (settings.sendVia === 'mta') {
+    const mtaServer = pickMtaServer(state.mtaServers, state.sentCount, settings.mtaServerRotateEvery)
+    if (mtaServer) {
+      return {
+        smtp: { host: mtaServer.host, port: MTA_RELAY_PORT, secure: false, noAuth: true },
+        vmtaName: cred.vmtaNameByServer?.[mtaServer.id]
+      }
+    }
+  }
+  return { smtp: { ...state.smtp, proxy: proxyUrl } }
+}
+
 async function runOneBatch(campaignId: number, settings: CampaignSettings, state: EngineState): Promise<number> {
   const credCount = state.credentials.length
   const baseUrl = (useRuntimeConfig().public?.baseUrl || 'http://localhost:3000').replace(/\/$/, '')
@@ -377,9 +483,6 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
     const cred = state.credentials[credIndex]!
     const from = buildFrom(cred, settings)
     const headers = parseHeaders(settings.headersRaw)
-    // Tag the message so PMTA routes it through this credential's own
-    // direct/relay identity instead of whatever its default vmta would be.
-    if (cred.vmtaName) headers['X-Virtual-MTA'] = cred.vmtaName
 
     for (let i = 0; i < tos.length; i++) {
       const to = tos[i]!
@@ -387,7 +490,14 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
       // campaign, not per-credential) — picked fresh for each send so rotation can
       // happen mid-wave, and derived from state.sentCount so it's resumable for free.
       const proxyUrl = pickProxyUrl(state.proxies, state.sentCount, settings.proxyRotateEvery)
-      const smtp = { ...state.smtp, proxy: proxyUrl }
+      const { smtp, vmtaName } = resolveSendTarget(state, settings, cred, proxyUrl)
+      // Tag the message so PMTA routes it through this credential's own
+      // direct/relay identity instead of whatever its default vmta would
+      // be — recomputed every send since which MTA server (and therefore
+      // which VMTA) is current can rotate mid-wave, even within one
+      // credential's group.
+      if (vmtaName) headers['X-Virtual-MTA'] = vmtaName
+      else delete headers['X-Virtual-MTA']
       try {
         const trackedHtml = await buildTrackedHtml(campaignId, state.runId, settings, to, baseUrl)
         const info = await sendOne({
@@ -546,10 +656,19 @@ async function runLoop(campaignId: number, settings: CampaignSettings, state: En
   }
 }
 
-async function resolveMtaServerName(settings: CampaignSettings): Promise<string | null> {
-  if (settings.sendVia !== 'mta' || !settings.mtaServerId) return null
-  const mtaServer = await prisma.mtaServer.findUnique({ where: { id: settings.mtaServerId }, select: { name: true } })
-  return mtaServer?.name ?? null
+/** CampaignRun's mtaServerId/mtaServerName columns are singular audit
+ * fields (no schema change for multi-server support) — id captures the
+ * first selected server (for any existing filtering/display that keys off
+ * it), name captures a comma-joined list of every selected server's name so
+ * the run history still shows the full picture. */
+async function resolveMtaServersAudit(settings: CampaignSettings): Promise<{ id: number | null, name: string | null }> {
+  if (settings.sendVia !== 'mta') return { id: null, name: null }
+  const ids = normalizeMtaServerIds(settings)
+  if (ids.length === 0) return { id: null, name: null }
+  const rows = await prisma.mtaServer.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } })
+  const byId = new Map(rows.map(r => [r.id, r.name]))
+  const orderedNames = ids.map(id => byId.get(id)).filter((n): n is string => !!n)
+  return { id: ids[0] ?? null, name: orderedNames.length > 0 ? orderedNames.join(', ') : null }
 }
 
 export async function startCampaign(campaignId: number) {
@@ -565,9 +684,12 @@ export async function startCampaign(campaignId: number) {
   const settings = campaign.settings as unknown as CampaignSettings
   const recipients = await resolveRecipients(settings)
   const credentials = await resolveCredentials(settings)
-  const smtp = await resolveSmtp(settings)
+  const smtp = settings.sendVia === 'mta'
+    ? { host: '', port: MTA_RELAY_PORT, secure: false, noAuth: true }
+    : await resolveSmtp(settings)
+  const mtaServers = settings.sendVia === 'mta' ? await resolveMtaServers(settings) : []
   const proxies = await resolveProxies(settings)
-  const mtaServerName = await resolveMtaServerName(settings)
+  const mtaServersAudit = await resolveMtaServersAudit(settings)
 
   const run = await prisma.campaignRun.create({
     data: {
@@ -579,8 +701,8 @@ export async function startCampaign(campaignId: number) {
       listName: campaign.list?.name ?? null,
       senderListId: settings.senderListId ?? null,
       senderListName: campaign.senderList?.name ?? null,
-      mtaServerId: settings.sendVia === 'mta' ? (settings.mtaServerId ?? null) : null,
-      mtaServerName,
+      mtaServerId: mtaServersAudit.id,
+      mtaServerName: mtaServersAudit.name,
       total: recipients.length
     }
   })
@@ -589,6 +711,7 @@ export async function startCampaign(campaignId: number) {
     recipients,
     credentials,
     smtp,
+    mtaServers,
     proxies,
     credentialQuota: Object.fromEntries(credentials.map(c => [c.id, settings.perCredential])),
     rrPointer: 0,
@@ -631,7 +754,10 @@ export async function resumeCampaign(campaignId: number) {
   const settings = campaign.settings as unknown as CampaignSettings
   const recipients = await resolveRecipients(settings)
   const credentials = await resolveCredentials(settings)
-  const smtp = await resolveSmtp(settings)
+  const smtp = settings.sendVia === 'mta'
+    ? { host: '', port: MTA_RELAY_PORT, secure: false, noAuth: true }
+    : await resolveSmtp(settings)
+  const mtaServers = settings.sendVia === 'mta' ? await resolveMtaServers(settings) : []
   const proxies = await resolveProxies(settings)
 
   const prevQuota = (campaign.credentialQuota as Record<string, number>) || {}
@@ -651,6 +777,7 @@ export async function resumeCampaign(campaignId: number) {
     recipients,
     credentials,
     smtp,
+    mtaServers,
     proxies,
     credentialQuota,
     rrPointer: campaign.rrPointer,

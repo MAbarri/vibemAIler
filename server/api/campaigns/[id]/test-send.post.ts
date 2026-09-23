@@ -38,8 +38,15 @@ export default defineEventHandler(async (event) => {
   let smtp: { host: string, port: number, secure: boolean, proxy?: string, noAuth?: boolean }
   let mtaVmtaName: string | undefined
   if (settings.sendVia === 'mta') {
-    if (!settings.mtaServerId) throw createError({ statusCode: 400, statusMessage: 'No MTA server selected' })
-    const mtaServer = await prisma.mtaServer.findUnique({ where: { id: settings.mtaServerId } })
+    // Multiple servers can be selected for rotation during a real run, but
+    // an ad-hoc test send just uses the first one — rotation timing doesn't
+    // mean anything for a single one-off message.
+    const mtaServerIds: number[] = Array.isArray(settings.mtaServerIds) && settings.mtaServerIds.length > 0
+      ? settings.mtaServerIds
+      : (settings.mtaServerId ? [settings.mtaServerId] : [])
+    const mtaServerId = mtaServerIds[0]
+    if (!mtaServerId) throw createError({ statusCode: 400, statusMessage: 'No MTA server selected' })
+    const mtaServer = await prisma.mtaServer.findUnique({ where: { id: mtaServerId } })
     if (!mtaServer) throw createError({ statusCode: 400, statusMessage: 'Selected MTA server no longer exists' })
     if (mtaServer.status !== 'installed') throw createError({ statusCode: 400, statusMessage: 'Selected MTA server is not installed yet' })
     smtp = { host: mtaServer.host, port: MTA_RELAY_PORT, secure: false, noAuth: true }
@@ -47,7 +54,7 @@ export default defineEventHandler(async (event) => {
     // Each credential needs its own matching VMTA (one relay identity per
     // mailbox — see resolveCredentials in campaignEngine.ts) rather than a
     // single campaign-wide identity, since PMTA's vmta config is static.
-    const vmta = await prisma.mtaVmta.findFirst({ where: { mtaServerId: settings.mtaServerId, senderCredentialId: cred.id } })
+    const vmta = await prisma.mtaVmta.findFirst({ where: { mtaServerId, senderCredentialId: cred.id } })
     if (!vmta) {
       throw createError({
         statusCode: 400,
