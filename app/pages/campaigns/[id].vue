@@ -822,18 +822,28 @@ function reloadAllMonitorIframes() {
   for (const serverId of monitorIframeRefs.keys()) reloadMonitorIframe(serverId)
 }
 
+const mtaMonitorAutoRefreshEnabled = ref(true)
 let mtaMonitorTimer: ReturnType<typeof setInterval> | undefined
-watch(() => form.mtaServerIds?.length, (count) => {
+function startMtaMonitorAutoReload() {
+  if (mtaMonitorTimer || !mtaMonitorAutoRefreshEnabled.value || !(form.mtaServerIds?.length)) return
+  mtaMonitorTimer = setInterval(reloadAllMonitorIframes, 5000)
+}
+function stopMtaMonitorAutoReload() {
   if (mtaMonitorTimer) {
     clearInterval(mtaMonitorTimer)
     mtaMonitorTimer = undefined
   }
-  if (count) {
-    mtaMonitorTimer = setInterval(reloadAllMonitorIframes, 5000)
-  }
+}
+watch(() => form.mtaServerIds?.length, () => {
+  stopMtaMonitorAutoReload()
+  startMtaMonitorAutoReload()
 }, { immediate: true })
+watch(mtaMonitorAutoRefreshEnabled, (enabled) => {
+  if (enabled) startMtaMonitorAutoReload()
+  else stopMtaMonitorAutoReload()
+})
 onUnmounted(() => {
-  if (mtaMonitorTimer) clearInterval(mtaMonitorTimer)
+  stopMtaMonitorAutoReload()
 })
 
 const restartingPmtaServerId = ref<number | null>(null)
@@ -1408,72 +1418,81 @@ async function clearQueue(serverId: number) {
 
             <div
               v-if="selectedMtaServers.length > 0"
-              class="flex flex-wrap gap-4"
+              class="flex flex-col gap-3"
             >
-              <div
-                v-for="s in selectedMtaServers"
-                :key="`monitor-${s.id}`"
-                class="flex flex-col gap-2"
-              >
-                <div class="flex items-center gap-2 flex-wrap">
-                  <span class="text-sm font-medium">{{ s.name }}</span>
-                  <UButton
-                    icon="i-lucide-refresh-cw"
-                    variant="ghost"
-                    color="neutral"
-                    size="xs"
-                    @click="reloadMonitorIframe(s.id)"
-                  >
-                    Refresh
-                  </UButton>
-                  <UButton
-                    icon="i-lucide-power"
-                    variant="soft"
-                    color="warning"
-                    size="xs"
-                    :loading="restartingPmtaServerId === s.id"
-                    @click="restartPmta(s.id)"
-                  >
-                    Restart PMTA
-                  </UButton>
-                  <UButton
-                    icon="i-lucide-power"
-                    variant="soft"
-                    color="neutral"
-                    size="xs"
-                    :loading="restartingPmtaHttpServerId === s.id"
-                    @click="restartPmtaHttp(s.id)"
-                  >
-                    Restart Monitor
-                  </UButton>
-                  <UButton
-                    icon="i-lucide-trash-2"
-                    variant="soft"
-                    color="error"
-                    size="xs"
-                    :loading="clearingQueueServerId === s.id"
-                    @click="clearQueue(s.id)"
-                  >
-                    Clear Queue
-                  </UButton>
-                  <a
-                    :href="`/api/mta-servers/${s.id}/proxy/`"
-                    target="_blank"
-                    class="text-xs text-primary hover:underline"
-                  >
-                    Open in new tab
-                  </a>
-                </div>
+              <div class="flex items-center gap-1.5">
+                <USwitch
+                  v-model="mtaMonitorAutoRefreshEnabled"
+                  size="sm"
+                />
+                <span class="text-xs text-muted">Auto-refresh monitors</span>
+              </div>
+              <div class="flex flex-wrap gap-4">
                 <div
-                  class="rounded-md border border-default overflow-hidden"
-                  style="width: 650px; height: 400px;"
+                  v-for="s in selectedMtaServers"
+                  :key="`monitor-${s.id}`"
+                  class="flex flex-col gap-2"
                 >
-                  <iframe
-                    :ref="(el: Element | null) => setMonitorIframeRef(s.id, el)"
-                    :src="monitorUrlFor(s.id)"
-                    class="w-full h-full"
-                    :title="`PMTA monitor — ${s.name}`"
-                  />
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="text-sm font-medium">{{ s.name }}</span>
+                    <UButton
+                      icon="i-lucide-refresh-cw"
+                      variant="ghost"
+                      color="neutral"
+                      size="xs"
+                      @click="reloadMonitorIframe(s.id)"
+                    >
+                      Refresh
+                    </UButton>
+                    <UButton
+                      icon="i-lucide-power"
+                      variant="soft"
+                      color="warning"
+                      size="xs"
+                      :loading="restartingPmtaServerId === s.id"
+                      @click="restartPmta(s.id)"
+                    >
+                      Restart PMTA
+                    </UButton>
+                    <UButton
+                      icon="i-lucide-power"
+                      variant="soft"
+                      color="neutral"
+                      size="xs"
+                      :loading="restartingPmtaHttpServerId === s.id"
+                      @click="restartPmtaHttp(s.id)"
+                    >
+                      Restart Monitor
+                    </UButton>
+                    <UButton
+                      icon="i-lucide-trash-2"
+                      variant="soft"
+                      color="error"
+                      size="xs"
+                      :loading="clearingQueueServerId === s.id"
+                      @click="clearQueue(s.id)"
+                    >
+                      Clear Queue
+                    </UButton>
+                    <a
+                      :href="`/api/mta-servers/${s.id}/proxy/`"
+                      target="_blank"
+                      class="text-xs text-primary hover:underline"
+                    >
+                      Open in new tab
+                    </a>
+                  </div>
+                  <div
+                    class="rounded-md border border-default overflow-hidden"
+                    style="width: 650px; height: 400px;"
+                  >
+                    <iframe
+                      :ref="(el: Element | null) => setMonitorIframeRef(s.id, el)"
+                      :src="monitorUrlFor(s.id)"
+                      class="w-full h-full"
+                      :title="`PMTA monitor — ${s.name}`"
+                    />
+                  </div>
                 </div>
               </div>
             </div>

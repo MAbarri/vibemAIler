@@ -182,9 +182,10 @@ function reloadMonitorIframe() {
   }
 }
 
+const autoRefreshEnabled = ref(true)
 let monitorReloadTimer: ReturnType<typeof setInterval> | undefined
 function startMonitorAutoReload() {
-  if (monitorReloadTimer) return
+  if (monitorReloadTimer || !autoRefreshEnabled.value) return
   monitorReloadTimer = setInterval(reloadMonitorIframe, 5000)
 }
 function stopMonitorAutoReload() {
@@ -193,6 +194,10 @@ function stopMonitorAutoReload() {
     monitorReloadTimer = undefined
   }
 }
+watch(autoRefreshEnabled, (enabled) => {
+  if (enabled) startMonitorAutoReload()
+  else stopMonitorAutoReload()
+})
 
 // ---------- Restart pmta / pmtahttp ----------
 // Separate buttons since they're independent concerns: pmta is the actual
@@ -871,6 +876,13 @@ async function checkPtr(vmta: MtaVmtaData) {
         <div class="flex items-center justify-between">
           <span class="font-medium">PMTA Monitor</span>
           <div class="flex items-center gap-3">
+            <div class="flex items-center gap-1.5">
+              <USwitch
+                v-model="autoRefreshEnabled"
+                size="sm"
+              />
+              <span class="text-xs text-muted">Auto-refresh</span>
+            </div>
             <UButton
               icon="i-lucide-refresh-cw"
               variant="ghost"
