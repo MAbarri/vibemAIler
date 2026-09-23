@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { applyPlaceholders } from '#shared/utils/placeholders'
+import { applyTracking } from '#shared/utils/tracking'
 
 interface CampaignSettings {
   listId: number | null
@@ -425,6 +426,68 @@ async function sendTest() {
 
 const activeTab = ref('text')
 
+// ---------- Merge tag insert toolbar ----------
+// Tracks which field (subject / plain-text body / html body) was last
+// focused, so clicking a tag button inserts into the right place. Nuxt UI's
+// UInput/UTextarea both expose their underlying native element via
+// `inputRef`/`textareaRef` (defineExpose), which is what lets us read/set
+// selectionStart/selectionEnd for cursor-position insertion.
+type TagTarget = 'subject' | 'text' | 'html'
+const lastFocusedField = ref<TagTarget>('text')
+const subjectFieldRef = useTemplateRef('subjectFieldRef')
+const textFieldRef = useTemplateRef('textFieldRef')
+const htmlFieldRef = useTemplateRef('htmlFieldRef')
+
+function fieldRefFor(target: TagTarget) {
+  if (target === 'subject') return subjectFieldRef.value
+  if (target === 'text') return textFieldRef.value
+  return htmlFieldRef.value
+}
+function formKeyFor(target: TagTarget): 'subject' | 'text' | 'html' {
+  return target
+}
+
+interface TagButton {
+  label: string
+  icon: string
+  insert: string
+}
+const tagButtons: TagButton[] = [
+  { label: 'Email', icon: 'i-lucide-at-sign', insert: '{{email}}' },
+  { label: 'Recipient name', icon: 'i-lucide-user', insert: '{{recipient_name}}' },
+  { label: 'Offer link', icon: 'i-lucide-link', insert: '{{offer_link}}' },
+  { label: 'Unsubscribe link', icon: 'i-lucide-log-out', insert: '{{unsubscribe_link}}' },
+  { label: 'Preferences link', icon: 'i-lucide-settings', insert: '{{preferences_link}}' },
+  { label: 'Date', icon: 'i-lucide-calendar', insert: '{{date}}' },
+  { label: 'Date +1 day', icon: 'i-lucide-calendar-plus', insert: '{{date+1D}}' },
+  { label: 'Date +1 hour', icon: 'i-lucide-clock', insert: '{{date+1H}}' },
+  { label: 'Random number', icon: 'i-lucide-hash', insert: '{{random_number:1-100}}' },
+  { label: 'Random string', icon: 'i-lucide-case-sensitive', insert: '{{random_string:8}}' },
+  { label: 'Random alphanumeric', icon: 'i-lucide-shuffle', insert: '{{random_alphanumeric:12}}' }
+]
+
+function insertTag(tag: string) {
+  const target = lastFocusedField.value
+  const key = formKeyFor(target)
+  const current = form[key] || ''
+  const fieldComponent = fieldRefFor(target) as { inputRef?: HTMLInputElement | null, textareaRef?: HTMLTextAreaElement | null } | null
+  const el = fieldComponent?.inputRef ?? fieldComponent?.textareaRef
+  if (el && typeof el.selectionStart === 'number') {
+    const start = el.selectionStart
+    const end = el.selectionEnd ?? start
+    const next = current.slice(0, start) + tag + current.slice(end)
+    form[key] = next
+    nextTick(() => {
+      el.focus()
+      const pos = start + tag.length
+      el.setSelectionRange(pos, pos)
+    })
+  } else {
+    // No cursor position available (field never focused yet) — just append.
+    form[key] = current + tag
+  }
+}
+
 // ---------- Preview ----------
 
 const previewOpen = ref(false)
@@ -440,9 +503,31 @@ const previewLinks = computed(() => {
   }
 })
 const previewEmail = computed(() => form.testTo || 'test@example.com')
-const previewSubject = computed(() => applyPlaceholders(form.subject, previewEmail.value, previewLinks.value) || '(no subject)')
-const previewText = computed(() => applyPlaceholders(form.text, previewEmail.value, previewLinks.value) || '')
-const previewHtml = computed(() => applyPlaceholders(form.html, previewEmail.value, previewLinks.value) || '')
+// Sample value only — real sends fill this from ListRecipient.name.
+const previewName = 'Jane Doe'
+// Never persisted anywhere — hitting /t/o/[token] or /t/c/[token] with a
+// token that doesn't exist in the DB is a harmless no-op (both route
+// handlers just look up the token and silently do nothing if not found), so
+// this is safe to use purely to visualize what the real tracking rewrite
+// would look like, without recording any fake opens/clicks.
+const previewToken = crypto.randomUUID()
+const previewBaseUrl = computed(() => (runtimeConfig.public?.baseUrl || 'http://localhost:3000').replace(/\/$/, ''))
+const previewTrackedHtml = computed(() => {
+  if (!form.html) return ''
+  if (!form.trackOpens && !form.trackClicks) return form.html
+  return applyTracking(form.html, previewToken, previewBaseUrl.value, {
+    trackOpens: !!form.trackOpens,
+    trackClicks: !!form.trackClicks
+  })
+})
+const previewTrackedLinkCount = computed(() => {
+  if (!form.trackClicks || !form.html) return 0
+  const matches = form.html.match(/<a\s[^>]*href=/gi)
+  return matches ? matches.length : 0
+})
+const previewSubject = computed(() => applyPlaceholders(form.subject, previewEmail.value, previewLinks.value, previewName) || '(no subject)')
+const previewText = computed(() => applyPlaceholders(form.text, previewEmail.value, previewLinks.value, previewName) || '')
+const previewHtml = computed(() => applyPlaceholders(previewTrackedHtml.value, previewEmail.value, previewLinks.value, previewName) || '')
 
 // ---------- MTA VMTA sync (one relay identity per sender credential) ----------
 // PMTA's own vmta config is static (no per-message credential rotation), so
@@ -888,10 +973,12 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
 
         <UFormField label="Subject">
           <UInput
+            ref="subjectFieldRef"
             v-model="form.subject"
             :disabled="!editable"
             placeholder="Supports {{email}}, {{offer_link}}"
             class="w-full"
+            @focus="lastFocusedField = 'subject'"
           />
         </UFormField>
 
@@ -927,22 +1014,42 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
           <template #content="{ item }">
             <UTextarea
               v-if="item.value === 'text'"
+              ref="textFieldRef"
               v-model="form.text"
               :disabled="!editable"
               :rows="10"
               class="w-full font-mono"
               placeholder="Plain text body. Supports {{email}}, {{offer_link}}."
+              @focus="lastFocusedField = 'text'"
             />
             <UTextarea
               v-else
+              ref="htmlFieldRef"
               v-model="form.html"
               :disabled="!editable"
               :rows="14"
               class="w-full font-mono"
               placeholder="HTML body. Supports {{email}}, {{offer_link}}."
+              @focus="lastFocusedField = 'html'"
             />
           </template>
         </UTabs>
+
+        <div class="flex flex-wrap items-center gap-1.5 pt-1">
+          <span class="text-xs text-muted mr-1">Insert tag into {{ lastFocusedField }}:</span>
+          <UButton
+            v-for="tag in tagButtons"
+            :key="tag.insert"
+            :icon="tag.icon"
+            size="xs"
+            variant="soft"
+            color="neutral"
+            :disabled="!editable"
+            @click="insertTag(tag.insert)"
+          >
+            {{ tag.label }}
+          </UButton>
+        </div>
 
         <div class="flex flex-col gap-3 pt-2 border-t border-default">
           <UFormField
@@ -1460,6 +1567,30 @@ const mtaMonitorUrl = computed(() => form.mtaServerId ? `/api/mta-servers/${form
               :items="[{ label: 'Desktop', value: 'desktop', icon: 'i-lucide-monitor' }, { label: 'Mobile', value: 'mobile', icon: 'i-lucide-smartphone' }]"
               size="xs"
             />
+          </div>
+
+          <div
+            v-if="activeTab === 'html' && (form.trackOpens || form.trackClicks)"
+            class="flex flex-wrap items-center gap-2"
+          >
+            <UBadge
+              v-if="form.trackOpens"
+              color="primary"
+              variant="subtle"
+              size="sm"
+              icon="i-lucide-eye"
+            >
+              Open pixel included
+            </UBadge>
+            <UBadge
+              v-if="form.trackClicks"
+              color="primary"
+              variant="subtle"
+              size="sm"
+              icon="i-lucide-link"
+            >
+              {{ previewTrackedLinkCount }} link{{ previewTrackedLinkCount === 1 ? '' : 's' }} wrapped for click tracking
+            </UBadge>
           </div>
 
           <pre
