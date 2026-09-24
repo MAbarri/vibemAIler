@@ -17,6 +17,7 @@
     "@prisma/adapter-pg": "^7.10.0",
     "@prisma/client": "7.10.0",
     "fast-xml-parser": "^5.11.1",
+    "html2canvas": "^1.4.1",
     "node-html-parser": "^9.0.4",
     "node-ssh": "^13.2.1",
     "nodemailer": "^10.0.10",

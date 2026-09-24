@@ -8,6 +8,7 @@ const links = [
   { label: 'Senders', icon: 'i-lucide-mail-plus', to: '/senders' },
   { label: 'Proxies', icon: 'i-lucide-shuffle', to: '/proxies' },
   { label: 'MTA Servers', icon: 'i-lucide-server', to: '/mta-servers' },
+  { label: 'Media', icon: 'i-lucide-image', to: '/media' },
   { label: 'Campaigns', icon: 'i-lucide-send', to: '/campaigns' },
   { label: 'Offers', icon: 'i-lucide-badge-percent', to: '/offers' },
   { label: 'Reports', icon: 'i-lucide-bar-chart-3', to: '/reports' },

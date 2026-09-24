@@ -506,6 +506,30 @@ function insertTag(tag: string) {
   }
 }
 
+// ---------- Media picker ----------
+// Lets the operator insert a previously-uploaded image's public URL into
+// whichever field (subject/text/html) was last focused — reuses the exact
+// same insertTag() cursor-insertion machinery as the merge-tag toolbar
+// above, just with a media URL string instead of a {{tag}}.
+interface MediaPickerRow {
+  id: number
+  originalName: string
+  url: string
+}
+const mediaPickerOpen = ref(false)
+const mediaPickerSearch = ref('')
+const { data: mediaPickerItems, refresh: refreshMediaPicker } = await useFetch<MediaPickerRow[]>('/api/media', {
+  query: computed(() => (mediaPickerSearch.value.trim() ? { q: mediaPickerSearch.value.trim() } : {})),
+  immediate: false
+})
+watch(mediaPickerOpen, (open) => {
+  if (open) refreshMediaPicker()
+})
+function insertMedia(item: MediaPickerRow) {
+  insertTag(item.url)
+  mediaPickerOpen.value = false
+}
+
 // ---------- Preview ----------
 
 const previewOpen = ref(false)
@@ -558,6 +582,42 @@ const viewSource = ref(false)
 watch(previewOpen, (open) => {
   if (open) viewSource.value = false
 })
+
+// ---------- Save preview screenshot to Media ----------
+// Rasterizes the rendered HTML preview iframe client-side (html2canvas) and
+// uploads the resulting PNG to the Media library. Rendering fidelity for
+// complex email HTML/CSS can be imperfect — this is a known limitation of
+// html2canvas, not a bug — good enough for a quick visual record/thumbnail.
+const previewIframeRef = useTemplateRef('previewIframeRef')
+const savingScreenshot = ref(false)
+
+async function saveScreenshotToMedia() {
+  const iframe = previewIframeRef.value
+  const doc = iframe?.contentDocument
+  if (!doc?.body) {
+    toast.add({ title: 'Preview not ready yet', color: 'error' })
+    return
+  }
+
+  savingScreenshot.value = true
+  try {
+    const { default: html2canvas } = await import('html2canvas')
+    const canvas = await html2canvas(doc.body, { backgroundColor: '#ffffff', useCORS: true })
+    const blob: Blob | null = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'))
+    if (!blob) throw new Error('Failed to render screenshot')
+
+    const filename = `preview-campaign-${route.params.id}-${Date.now()}.png`
+    const formData = new FormData()
+    formData.append('file', blob, filename)
+    await $fetch('/api/media/upload', { method: 'POST', body: formData })
+
+    toast.add({ title: 'Screenshot saved to Media', color: 'success' })
+  } catch (err: any) {
+    toast.add({ title: 'Failed to save screenshot', description: err?.data?.statusMessage || err?.message, color: 'error' })
+  } finally {
+    savingScreenshot.value = false
+  }
+}
 
 function encodeHeaderValue(value: string): string {
   // eslint-disable-next-line no-control-regex
@@ -1229,6 +1289,16 @@ async function clearQueue(serverId: number) {
           >
             {{ tag.label }}
           </UButton>
+          <UButton
+            icon="i-lucide-image"
+            size="xs"
+            variant="soft"
+            color="neutral"
+            :disabled="!editable"
+            @click="mediaPickerOpen = true"
+          >
+            Media
+          </UButton>
         </div>
 
         <UButton
@@ -1812,6 +1882,17 @@ async function clearQueue(serverId: number) {
               >
                 {{ viewSource ? 'Rendered view' : 'View source' }}
               </UButton>
+              <UButton
+                v-if="!viewSource && activeTab === 'html'"
+                icon="i-lucide-camera"
+                size="xs"
+                variant="soft"
+                color="neutral"
+                :loading="savingScreenshot"
+                @click="saveScreenshotToMedia"
+              >
+                Save screenshot
+              </UButton>
             </div>
           </div>
 
@@ -1856,13 +1937,82 @@ async function clearQueue(serverId: number) {
             class="flex justify-center rounded-md border border-default bg-elevated/50 p-3"
           >
             <iframe
+              ref="previewIframeRef"
               :srcdoc="previewHtml"
-              sandbox=""
+              sandbox="allow-same-origin"
               class="bg-white rounded border border-default transition-all"
               :class="previewDevice === 'mobile' ? 'w-[390px]' : 'w-full'"
               style="height: 500px"
             />
           </div>
+        </div>
+      </template>
+    </UModal>
+
+    <!-- Media picker modal -->
+    <UModal
+      v-model:open="mediaPickerOpen"
+      title="Insert media"
+      :description="`Inserting into: ${lastFocusedField}`"
+      :ui="{ content: 'max-w-3xl' }"
+    >
+      <template #body>
+        <div class="flex flex-col gap-3">
+          <UInput
+            v-model="mediaPickerSearch"
+            icon="i-lucide-search"
+            placeholder="Search by filename..."
+          />
+          <div
+            v-if="!mediaPickerItems?.length"
+            class="text-center py-8 text-muted"
+          >
+            No images yet. Upload some in the Media library first.
+          </div>
+          <div
+            v-else
+            class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-[400px] overflow-y-auto"
+          >
+            <button
+              v-for="item in mediaPickerItems"
+              :key="item.id"
+              type="button"
+              class="flex flex-col gap-1 border border-default rounded-lg overflow-hidden hover:border-primary transition-colors text-left"
+              @click="insertMedia(item)"
+            >
+              <div class="aspect-square bg-elevated flex items-center justify-center overflow-hidden">
+                <img
+                  :src="item.url"
+                  :alt="item.originalName"
+                  class="w-full h-full object-cover"
+                >
+              </div>
+              <span
+                class="text-xs px-1.5 pb-1.5 truncate"
+                :title="item.originalName"
+              >
+                {{ item.originalName }}
+              </span>
+            </button>
+          </div>
+        </div>
+      </template>
+      <template #footer>
+        <div class="flex justify-between items-center w-full">
+          <NuxtLink
+            to="/media"
+            target="_blank"
+            class="text-xs text-primary hover:underline"
+          >
+            Open Media library
+          </NuxtLink>
+          <UButton
+            variant="ghost"
+            color="neutral"
+            @click="mediaPickerOpen = false"
+          >
+            Cancel
+          </UButton>
         </div>
       </template>
     </UModal>

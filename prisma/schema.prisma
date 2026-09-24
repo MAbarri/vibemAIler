@@ -477,6 +477,28 @@ model AppSetting {
   @@map("app_settings")
 }
 
+// An uploaded image, stored on local disk under MEDIA_STORAGE_DIR (see
+// server/utils/media.ts) and served publicly at PUBLIC_BASE_URL + /media/
+// <filename> (see server/routes/media/[filename].get.ts). Images only for
+// now. Note: with no persistent volume/object storage wired up yet, files
+// on disk (and therefore these rows' underlying images) do NOT survive a
+// redeploy/container recreation — only the DB row would remain, pointing
+// at a now-missing file. Revisit with a mounted volume or S3 if this
+// becomes a real problem.
+model Media {
+  id           Int      @id @default(autoincrement())
+  // Random, filesystem-safe name actually used on disk (and in the public
+  // URL) — never the user's original filename, to avoid collisions and
+  // path-traversal/encoding issues.
+  filename     String   @unique
+  originalName String
+  mimeType     String
+  size         Int // bytes
+  createdAt    DateTime @default(now())
+
+  @@map("media")
+}
+
 // Local cache of MaxBounty affiliate campaigns ("offers"), populated by a
 // manual sync against GET /campaigns/{list}. Summary fields (name, status,
 // defaultRate, rateType, thumbnail, highlight) come from that list endpoint;
