@@ -515,6 +515,7 @@ interface MediaPickerRow {
   id: number
   originalName: string
   url: string
+  shortUrl: string | null
 }
 const mediaPickerOpen = ref(false)
 const mediaPickerSearch = ref('')
@@ -525,8 +526,8 @@ const { data: mediaPickerItems, refresh: refreshMediaPicker } = await useFetch<M
 watch(mediaPickerOpen, (open) => {
   if (open) refreshMediaPicker()
 })
-function insertMedia(item: MediaPickerRow) {
-  insertTag(item.url)
+function insertMedia(item: MediaPickerRow, useShortUrl = false) {
+  insertTag(useShortUrl && item.shortUrl ? item.shortUrl : item.url)
   mediaPickerOpen.value = false
 }
 
@@ -1973,27 +1974,41 @@ async function clearQueue(serverId: number) {
             v-else
             class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-[400px] overflow-y-auto"
           >
-            <button
+            <div
               v-for="item in mediaPickerItems"
               :key="item.id"
-              type="button"
-              class="flex flex-col gap-1 border border-default rounded-lg overflow-hidden hover:border-primary transition-colors text-left"
-              @click="insertMedia(item)"
+              class="flex flex-col gap-1 border border-default rounded-lg overflow-hidden hover:border-primary transition-colors"
             >
-              <div class="aspect-square bg-elevated flex items-center justify-center overflow-hidden">
+              <button
+                type="button"
+                class="aspect-square bg-elevated flex items-center justify-center overflow-hidden"
+                :title="item.shortUrl ? 'Insert public URL' : 'Insert URL'"
+                @click="insertMedia(item)"
+              >
                 <img
                   :src="item.url"
                   :alt="item.originalName"
                   class="w-full h-full object-cover"
                 >
-              </div>
+              </button>
               <span
-                class="text-xs px-1.5 pb-1.5 truncate"
+                class="text-xs px-1.5 truncate"
                 :title="item.originalName"
               >
                 {{ item.originalName }}
               </span>
-            </button>
+              <UButton
+                v-if="item.shortUrl"
+                size="xs"
+                variant="soft"
+                color="neutral"
+                icon="i-lucide-link"
+                class="mx-1.5 mb-1.5 justify-center"
+                @click="insertMedia(item, true)"
+              >
+                Insert short link
+              </UButton>
+            </div>
           </div>
         </div>
       </template>

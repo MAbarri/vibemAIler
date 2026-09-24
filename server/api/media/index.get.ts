@@ -18,6 +18,8 @@ export default defineEventHandler(async (event) => {
     mimeType: m.mimeType,
     size: m.size,
     createdAt: m.createdAt,
-    url: mediaPublicUrl(m.filename)
+    url: mediaPublicUrl(m.filename),
+    shortUrl: m.shortUrl,
+    linkDomainId: m.linkDomainId
   }))
 })

@@ -165,6 +165,8 @@ model LinkDomain {
   // rows added manually (domain bound to the Worker out-of-band).
   cloudflareWorkerDomainId String?
 
+  media Media[]
+
   @@map("link_domains")
 }
 
@@ -495,6 +497,16 @@ model Media {
   mimeType     String
   size         Int // bytes
   createdAt    DateTime @default(now())
+
+  // Optional Sink-shortened link pointing at this image's own public URL —
+  // same mechanism as Campaign.offerLinkUrl/offerLinkSlug (see
+  // server/utils/sink.ts's createOrUpdateSinkLink/deleteSinkLink), just
+  // keyed off a Media row instead of a Campaign. Generated on demand via
+  // server/api/media/[id]/shorten.post.ts, not automatically on upload.
+  shortUrl     String?
+  shortSlug    String?
+  linkDomainId Int?
+  linkDomain   LinkDomain? @relation(fields: [linkDomainId], references: [id], onDelete: SetNull)
 
   @@map("media")
 }

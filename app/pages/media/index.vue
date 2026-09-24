@@ -7,13 +7,26 @@ interface MediaRow {
   size: number
   createdAt: string
   url: string
+  shortUrl: string | null
+  linkDomainId: number | null
+}
+
+interface LinkDomainRow {
+  id: number
+  domain: string
+  label: string | null
 }
 
 const search = ref('')
 const { data: media, refresh, status } = await useFetch<MediaRow[]>('/api/media', {
   query: computed(() => (search.value.trim() ? { q: search.value.trim() } : {}))
 })
+const { data: linkDomains } = await useFetch<LinkDomainRow[]>('/api/link-domains')
+const linkDomainOptions = computed(() => (linkDomains.value || []).map(d => ({ label: d.label ? `${d.domain} — ${d.label}` : d.domain, value: d.id })))
 const toast = useToast()
+function apiErrorMessage(err: unknown): string | undefined {
+  return (err as { data?: { statusMessage?: string } } | undefined)?.data?.statusMessage
+}
 
 const fileInputRef = useTemplateRef('fileInputRef')
 const uploading = ref(false)
@@ -36,8 +49,8 @@ async function onFilesSelected(event: Event) {
     }
     toast.add({ title: files.length > 1 ? `${files.length} images uploaded` : 'Image uploaded', color: 'success' })
     await refresh()
-  } catch (err: any) {
-    toast.add({ title: 'Upload failed', description: err?.data?.statusMessage, color: 'error' })
+  } catch (err) {
+    toast.add({ title: 'Upload failed', description: apiErrorMessage(err), color: 'error' })
   } finally {
     uploading.value = false
     input.value = ''
@@ -66,10 +79,50 @@ async function confirmDelete() {
     await $fetch(`/api/media/${deleteTarget.value.id}`, { method: 'DELETE' })
     toast.add({ title: 'Image deleted', color: 'success' })
     await refresh()
-  } catch (err: any) {
-    toast.add({ title: 'Failed to delete', description: err?.data?.statusMessage, color: 'error' })
+  } catch (err) {
+    toast.add({ title: 'Failed to delete', description: apiErrorMessage(err), color: 'error' })
   } finally {
     deleteTarget.value = null
+  }
+}
+
+// ---------- Shorten link (Sink) ----------
+const shortenTarget = ref<MediaRow | null>(null)
+const shortenLinkDomainId = ref<number | null>(null)
+const shortenCloaking = ref(true)
+const shortening = ref(false)
+
+function openShortenModal(m: MediaRow) {
+  shortenTarget.value = m
+  shortenLinkDomainId.value = m.linkDomainId ?? linkDomainOptions.value[0]?.value ?? null
+  shortenCloaking.value = true
+}
+
+async function confirmShorten() {
+  if (!shortenTarget.value || !shortenLinkDomainId.value) return
+  shortening.value = true
+  try {
+    await $fetch(`/api/media/${shortenTarget.value.id}/shorten`, {
+      method: 'POST',
+      body: { linkDomainId: shortenLinkDomainId.value, cloaking: shortenCloaking.value }
+    })
+    toast.add({ title: 'Short link generated', color: 'success' })
+    shortenTarget.value = null
+    await refresh()
+  } catch (err) {
+    toast.add({ title: 'Failed to generate short link', description: apiErrorMessage(err), color: 'error' })
+  } finally {
+    shortening.value = false
+  }
+}
+
+async function removeShortLink(m: MediaRow) {
+  try {
+    await $fetch(`/api/media/${m.id}/shorten`, { method: 'DELETE' })
+    toast.add({ title: 'Short link removed', color: 'success' })
+    await refresh()
+  } catch (err) {
+    toast.add({ title: 'Failed to remove short link', description: apiErrorMessage(err), color: 'error' })
   }
 }
 </script>
@@ -128,7 +181,7 @@ async function confirmDelete() {
             class="w-full h-full object-cover"
           >
         </div>
-        <div class="px-2 pb-2 flex flex-col gap-1">
+        <div class="px-2 pb-2 flex flex-col gap-1.5">
           <span
             class="text-xs font-medium truncate"
             :title="m.originalName"
@@ -136,12 +189,43 @@ async function confirmDelete() {
             {{ m.originalName }}
           </span>
           <span class="text-xs text-muted">{{ formatSize(m.size) }} · {{ new Date(m.createdAt).toLocaleDateString() }}</span>
-          <div class="flex justify-end gap-1">
+
+          <div
+            v-if="m.shortUrl"
+            class="flex items-center gap-1 rounded-md border border-default bg-elevated/50 px-1.5 py-1"
+          >
+            <span class="text-xs font-mono truncate flex-1">{{ m.shortUrl }}</span>
             <UButton
               icon="i-lucide-copy"
               variant="ghost"
               color="neutral"
               size="xs"
+              @click="copyUrl(m.shortUrl)"
+            />
+            <UButton
+              icon="i-lucide-x"
+              variant="ghost"
+              color="error"
+              size="xs"
+              @click="removeShortLink(m)"
+            />
+          </div>
+
+          <div class="flex justify-end gap-1">
+            <UButton
+              :icon="m.shortUrl ? 'i-lucide-refresh-cw' : 'i-lucide-link'"
+              variant="ghost"
+              color="neutral"
+              size="xs"
+              :title="m.shortUrl ? 'Refresh short link' : 'Shorten link'"
+              @click="openShortenModal(m)"
+            />
+            <UButton
+              icon="i-lucide-copy"
+              variant="ghost"
+              color="neutral"
+              size="xs"
+              title="Copy public URL"
               @click="copyUrl(m.url)"
             />
             <UButton
@@ -181,6 +265,64 @@ async function confirmDelete() {
             @click="confirmDelete"
           >
             Delete
+          </UButton>
+        </div>
+      </template>
+    </UModal>
+
+    <UModal
+      :open="!!shortenTarget"
+      :title="shortenTarget?.shortUrl ? 'Refresh short link' : 'Shorten link'"
+      @update:open="(v) => { if (!v) shortenTarget = null }"
+    >
+      <template #body>
+        <div class="flex flex-col gap-4">
+          <p class="text-sm text-muted">
+            Generates a Sink-shortened link pointing at "<strong>{{ shortenTarget?.originalName }}</strong>"'s
+            public URL — useful for embedding a shorter/cloaked link instead of the raw one.
+          </p>
+          <UFormField label="Link domain">
+            <USelectMenu
+              :model-value="shortenLinkDomainId ?? undefined"
+              :items="linkDomainOptions"
+              value-key="value"
+              class="w-full"
+              placeholder="Select a domain"
+              @update:model-value="(v) => (shortenLinkDomainId = v ?? null)"
+            />
+            <p
+              v-if="linkDomainOptions.length === 0"
+              class="text-xs text-muted mt-1.5"
+            >
+              No link domains yet. <NuxtLink
+                to="/link-domains"
+                class="text-primary hover:underline"
+              >Add one</NuxtLink> first.
+            </p>
+          </UFormField>
+          <UFormField
+            label="Cloaking"
+            hint="Serves the image inline behind the short link instead of redirecting — disable to do a plain redirect instead"
+          >
+            <USwitch v-model="shortenCloaking" />
+          </UFormField>
+        </div>
+      </template>
+      <template #footer>
+        <div class="flex justify-end gap-2 w-full">
+          <UButton
+            variant="ghost"
+            color="neutral"
+            @click="shortenTarget = null"
+          >
+            Cancel
+          </UButton>
+          <UButton
+            :loading="shortening"
+            :disabled="!shortenLinkDomainId"
+            @click="confirmShorten"
+          >
+            Generate
           </UButton>
         </div>
       </template>
