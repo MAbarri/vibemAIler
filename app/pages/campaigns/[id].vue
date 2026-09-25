@@ -247,6 +247,14 @@ async function copyOfferLink() {
   toast.add({ title: 'Copied to clipboard', color: 'success' })
 }
 
+const offerLinkDisabledReasons = computed(() => {
+  const reasons: string[] = []
+  if (!editable.value) reasons.push('Locked while the campaign is running or paused.')
+  if (!form.offerId) reasons.push('Select an offer above.')
+  if (!form.linkDomainId) reasons.push('Select a link domain above.')
+  return reasons
+})
+
 const duplicating = ref(false)
 async function duplicateCampaign() {
   duplicating.value = true
@@ -441,6 +449,14 @@ async function sendTest() {
     testSending.value = false
   }
 }
+
+const testSendDisabledReasons = computed(() => {
+  const reasons: string[] = []
+  if (!form.testTo) reasons.push('Enter a "Send test to" email address.')
+  if (!form.testCredentialId) reasons.push('No active sender credential available — pick a sender list with active credentials above.')
+  reasons.push(...mtaIncompleteReasons.value)
+  return reasons
+})
 
 const activeTab = ref('text')
 
@@ -777,6 +793,20 @@ const vmtasFullySynced = computed(() => {
 })
 
 const mtaModeIncomplete = computed(() => form.sendVia === 'mta' && ((form.mtaServerIds?.length ?? 0) === 0 || !form.senderListId || !vmtasFullySynced.value))
+
+// Breaks mtaModeIncomplete down into the specific unmet condition(s), for
+// surfacing under buttons it disables (Send test email / Start campaign)
+// so it's clear exactly what's missing instead of just "it's disabled".
+const mtaIncompleteReasons = computed(() => {
+  const reasons: string[] = []
+  if (form.sendVia !== 'mta') return reasons
+  if ((form.mtaServerIds?.length ?? 0) === 0) reasons.push('Select at least one MTA server below.')
+  if (!form.senderListId) reasons.push('Select a sender list above.')
+  if (form.senderListId && (form.mtaServerIds?.length ?? 0) > 0 && !vmtasFullySynced.value) {
+    reasons.push('Not all selected MTA servers have fully synced VMTAs yet — sync them below.')
+  }
+  return reasons
+})
 
 const syncingVmtaServerId = ref<number | null>(null)
 async function syncMtaVmtas(serverId: number) {
@@ -1169,6 +1199,17 @@ async function clearQueue(serverId: number) {
         >
           {{ form.offerLinkUrl ? 'Refresh offer link' : 'Generate offer link' }}
         </UButton>
+        <ul
+          v-if="offerLinkDisabledReasons.length"
+          class="text-xs text-warning flex flex-col gap-0.5 -mt-2"
+        >
+          <li
+            v-for="reason in offerLinkDisabledReasons"
+            :key="reason"
+          >
+            {{ reason }}
+          </li>
+        </ul>
         <div
           v-if="form.offerLinkUrl"
           class="flex items-center gap-2 rounded-lg border border-default bg-elevated/50 px-3 py-2"
@@ -1301,6 +1342,12 @@ async function clearQueue(serverId: number) {
             Media
           </UButton>
         </div>
+        <p
+          v-if="!editable"
+          class="text-xs text-warning -mt-1.5"
+        >
+          Locked while the campaign is running or paused.
+        </p>
 
         <UButton
           icon="i-lucide-eye"
@@ -1372,6 +1419,17 @@ async function clearQueue(serverId: number) {
         >
           Send test email
         </UButton>
+        <ul
+          v-if="testSendDisabledReasons.length"
+          class="text-xs text-warning flex flex-col gap-0.5 -mt-2"
+        >
+          <li
+            v-for="reason in testSendDisabledReasons"
+            :key="reason"
+          >
+            {{ reason }}
+          </li>
+        </ul>
         <UAlert
           v-if="testResult"
           :color="testResult.ok ? 'success' : 'error'"
@@ -1631,25 +1689,46 @@ async function clearQueue(serverId: number) {
           />
         </UFormField>
 
-        <div class="flex gap-2">
-          <UButton
-            :loading="saving"
-            :disabled="!editable"
-            @click="saveSettings"
-          >
-            Save settings
-          </UButton>
+        <div class="flex flex-wrap items-start gap-2">
+          <div class="flex flex-col gap-1">
+            <UButton
+              :loading="saving"
+              :disabled="!editable"
+              @click="saveSettings"
+            >
+              Save settings
+            </UButton>
+            <p
+              v-if="!editable"
+              class="text-xs text-warning"
+            >
+              Locked while the campaign is running or paused.
+            </p>
+          </div>
 
-          <UButton
-            v-if="['draft', 'done', 'cancelled', 'error'].includes(campaign.status)"
-            color="primary"
-            icon="i-lucide-play"
-            :loading="acting"
-            :disabled="mtaModeIncomplete"
-            @click="callAction('start')"
-          >
-            Start campaign
-          </UButton>
+          <div class="flex flex-col gap-1">
+            <UButton
+              v-if="['draft', 'done', 'cancelled', 'error'].includes(campaign.status)"
+              color="primary"
+              icon="i-lucide-play"
+              :loading="acting"
+              :disabled="mtaModeIncomplete"
+              @click="callAction('start')"
+            >
+              Start campaign
+            </UButton>
+            <ul
+              v-if="mtaModeIncomplete && mtaIncompleteReasons.length"
+              class="text-xs text-warning flex flex-col gap-0.5"
+            >
+              <li
+                v-for="reason in mtaIncompleteReasons"
+                :key="reason"
+              >
+                {{ reason }}
+              </li>
+            </ul>
+          </div>
           <UButton
             v-if="campaign.status === 'running'"
             color="warning"
