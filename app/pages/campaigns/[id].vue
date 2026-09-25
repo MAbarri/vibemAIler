@@ -978,6 +978,49 @@ async function clearQueue(serverId: number) {
     clearingQueueServerId.value = null
   }
 }
+
+// ---------- PMTA logs modal ----------
+interface VmtaOption { id: number, name: string, label: string | null }
+const logsModalServer = ref<{ id: number, name: string } | null>(null)
+const logsVmtaOptions = ref<VmtaOption[]>([])
+const logsSelectedVmta = ref<string>('') // '' = All VMTAs
+const logsLines = ref<string[]>([])
+const logsLoading = ref(false)
+
+const logsVmtaSelectItems = computed(() => [
+  { label: 'All VMTAs', value: '' },
+  ...logsVmtaOptions.value.map(v => ({ label: v.label ? `${v.name} — ${v.label}` : v.name, value: v.name }))
+])
+
+async function openLogsModal(server: { id: number, name: string }) {
+  logsModalServer.value = server
+  logsSelectedVmta.value = ''
+  logsLines.value = []
+  try {
+    logsVmtaOptions.value = await $fetch<VmtaOption[]>(`/api/mta-servers/${server.id}/vmtas`)
+  } catch {
+    logsVmtaOptions.value = []
+  }
+  await refreshLogs()
+}
+
+async function refreshLogs() {
+  if (!logsModalServer.value) return
+  logsLoading.value = true
+  try {
+    const res = await $fetch<{ lines: string[] }>(`/api/mta-servers/${logsModalServer.value.id}/logs`, {
+      query: logsSelectedVmta.value ? { vmta: logsSelectedVmta.value } : {}
+    })
+    logsLines.value = res.lines
+  } catch (err) {
+    toast.add({ title: 'Failed to load logs', description: (err as { data?: { statusMessage?: string } })?.data?.statusMessage, color: 'error' })
+  } finally {
+    logsLoading.value = false
+  }
+}
+watch(logsSelectedVmta, () => {
+  if (logsModalServer.value) refreshLogs()
+})
 </script>
 
 <template>
@@ -1603,6 +1646,15 @@ async function clearQueue(serverId: number) {
                     >
                       Clear Queue
                     </UButton>
+                    <UButton
+                      icon="i-lucide-scroll-text"
+                      variant="soft"
+                      color="neutral"
+                      size="xs"
+                      @click="openLogsModal(s)"
+                    >
+                      Open Logs
+                    </UButton>
                     <a
                       :href="`/api/mta-servers/${s.id}/proxy/`"
                       target="_blank"
@@ -2106,6 +2158,51 @@ async function clearQueue(serverId: number) {
             @click="mediaPickerOpen = false"
           >
             Cancel
+          </UButton>
+        </div>
+      </template>
+    </UModal>
+
+    <!-- PMTA logs modal -->
+    <UModal
+      :open="!!logsModalServer"
+      :title="`Bounce logs — ${logsModalServer?.name ?? ''}`"
+      description="Last 500 bounce records (last 24h) from PMTA's accounting CSVs — includes the exact SMTP failure reason per bounce"
+      :ui="{ content: 'max-w-4xl' }"
+      @update:open="(v) => { if (!v) logsModalServer = null }"
+    >
+      <template #body>
+        <div class="flex flex-col gap-3">
+          <div class="flex items-center gap-2">
+            <USelectMenu
+              v-model="logsSelectedVmta"
+              :items="logsVmtaSelectItems"
+              value-key="value"
+              class="w-72"
+            />
+            <UButton
+              icon="i-lucide-refresh-cw"
+              variant="soft"
+              color="neutral"
+              size="sm"
+              :loading="logsLoading"
+              @click="refreshLogs"
+            >
+              Refresh
+            </UButton>
+            <span class="text-xs text-muted ml-auto">{{ logsLines.length }} line{{ logsLines.length === 1 ? '' : 's' }}</span>
+          </div>
+          <pre class="whitespace-pre font-mono text-xs max-h-[500px] overflow-auto rounded-md border border-default bg-elevated/50 p-3">{{ logsLines.length ? logsLines.join('\n') : (logsLoading ? 'Loading…' : 'No bounces found in the last 24h.') }}</pre>
+        </div>
+      </template>
+      <template #footer>
+        <div class="flex justify-end w-full">
+          <UButton
+            variant="ghost"
+            color="neutral"
+            @click="logsModalServer = null"
+          >
+            Close
           </UButton>
         </div>
       </template>
