@@ -26,6 +26,27 @@ function isSafeUrl(url: string): boolean {
   }
 }
 
+/** Recognizes a URL that's already a Sink short link on one of your
+ * configured Link Domains (e.g. an offer link you shortened by hand in
+ * Sink's own dashboard and pasted directly into the template) — checked
+ * against ALL LinkDomain rows, not just the one selected for this
+ * campaign's tracking, since Sink links aren't domain-scoped (any bound
+ * domain resolves any slug; see LinkDomain's schema comment). Returns null
+ * for anything else (including the domain root with no slug), which falls
+ * through to the normal "wrap it in a new tracked link" path below. */
+function matchKnownSinkLink(url: string, domains: Set<string>): { domain: string, slug: string } | null {
+  try {
+    const parsed = new URL(url)
+    const hostname = parsed.hostname.toLowerCase()
+    if (!domains.has(hostname)) return null
+    const slug = parsed.pathname.replace(/^\/|\/$/g, '')
+    if (!slug) return null
+    return { domain: hostname, slug }
+  } catch {
+    return null
+  }
+}
+
 /** Finds every distinct trackable URL in a template: `<a href>` for clicks,
  * `<img src>` for opens (an image request is the "open" signal — no
  * synthetic 1x1 pixel is used, since those get stripped by mail-client
@@ -93,7 +114,14 @@ export async function ensureCampaignTrackedLinks(
   })
   const existingByKey = new Map(existing.map(row => [`${row.kind}:${row.originalUrl}`, row]))
 
-  const sinkToken = await getSinkApiToken()
+  const linkDomains = new Set(
+    (await prisma.linkDomain.findMany({ select: { domain: true } })).map(d => d.domain.toLowerCase())
+  )
+  // Lazy — only actually fetched if some URL isn't already a recognized
+  // Sink link and genuinely needs a new one created, so campaigns made up
+  // entirely of manually-pasted Sink links work even without a Sink API
+  // token configured.
+  let sinkToken: string | undefined
 
   for (const { url, kind } of wanted) {
     const map = kind === 'CLICK' ? clickLinks : openLinks
@@ -103,7 +131,23 @@ export async function ensureCampaignTrackedLinks(
       continue
     }
 
+    // Already a Sink short link on one of your own domains (e.g. pasted by
+    // hand after shortening it yourself in Sink) — register it as-is
+    // instead of wrapping it in a brand new tracked link. No Sink API call
+    // needed, no extra redirect hop, and any query params/cloaking you
+    // already configured on it are preserved untouched (applyTracking only
+    // appends `?t=`/`&t=` to whatever's already here).
+    const known = matchKnownSinkLink(url, linkDomains)
+    if (known) {
+      await prisma.campaignTrackedLink.create({
+        data: { campaignId, kind, originalUrl: url, sinkSlug: known.slug, sinkDomain: known.domain }
+      })
+      map[url] = url
+      continue
+    }
+
     try {
+      sinkToken ??= await getSinkApiToken()
       const result = await createOrUpdateSinkLink(domain, sinkToken, {
         url,
         cloaking: false,
