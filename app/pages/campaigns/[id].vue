@@ -564,6 +564,46 @@ async function sendHelloTest() {
   }
 }
 
+// ---------- Test hello all senders ----------
+// Sends one unique hello-test email per active credential in the selected
+// sender list, sequentially (a real queue, one at a time, not all at
+// once) — a deliberate, explicit health check: any credential that fails
+// is banned outright (no cooldown/quota nuance like a live campaign send
+// gets — see server/utils/credentialHealth.ts), since the whole point of
+// running this is "which of my senders are actually working right now".
+const helloTestAllSending = ref(false)
+async function sendHelloTestAll() {
+  // eslint-disable-next-line no-alert -- deliberately blocking confirmation:
+  // this can really ban real credentials, not just a dry-run preview.
+  if (!confirm('This sends one test email per active credential in the selected sender list, one at a time, and BANS any credential that fails. Continue?')) return
+
+  helloTestAllSending.value = true
+  testResult.value = null
+  try {
+    const res = await $fetch<{
+      total: number
+      succeeded: number
+      failed: number
+      results: { credentialId: number, email: string, ok: boolean, error?: string, banned?: boolean }[]
+    }>(`/api/campaigns/${id.value}/test-hello-all`, {
+      method: 'POST',
+      body: { to: form.testTo, settingsOverride: form }
+    })
+    const failedList = res.results.filter(r => !r.ok).map(r => `${r.email} (${r.error})`).join('; ')
+    testResult.value = {
+      ok: res.failed === 0,
+      message: res.failed === 0
+        ? `All ${res.total} credential(s) passed.`
+        : `${res.succeeded}/${res.total} passed, ${res.failed} banned: ${failedList}`
+    }
+  } catch (err: any) {
+    testResult.value = { ok: false, message: err?.data?.statusMessage || 'Failed' }
+  } finally {
+    helloTestAllSending.value = false
+  }
+}
+
+
 const activeTab = ref('text')
 
 // ---------- Merge tag insert toolbar ----------
@@ -1641,12 +1681,25 @@ async function scanBouncesNow() {
           >
             Send hello test
           </UButton>
+          <UButton
+            :loading="helloTestAllSending"
+            :disabled="!form.testTo || mtaModeIncomplete"
+            variant="soft"
+            color="warning"
+            class="self-start"
+            @click="sendHelloTestAll"
+          >
+            Test hello all senders
+          </UButton>
         </div>
         <p class="text-xs text-muted -mt-2">
           "Send hello test" ignores this campaign's subject/text/HTML entirely and sends a short,
           randomly-varied plain-text "hello" message instead (no links, images, or tracking) — use
           it to check deliverability of your sending setup (credential/domain/IP) independent of
-          your actual template content.
+          your actual template content. "Test hello all senders" sends that same kind of message
+          once per active credential in the sender list, one at a time — any credential that fails
+          is banned immediately (unlike a real campaign send, which uses a self-healing cooldown
+          for transient/quota errors instead — see the Senders page).
         </p>
         <ul
           v-if="testSendDisabledReasons.length"
