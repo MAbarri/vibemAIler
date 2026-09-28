@@ -438,11 +438,14 @@ async function sendTest() {
   testSending.value = true
   testResult.value = null
   try {
-    const res = await $fetch<{ ok: boolean, messageId: string, usedCredential: string }>(`/api/campaigns/${id.value}/test-send`, {
+    const res = await $fetch<{ ok: boolean, messageId: string, usedCredential: string, trackingToken?: string }>(`/api/campaigns/${id.value}/test-send`, {
       method: 'POST',
       body: { to: form.testTo, credentialId: form.testCredentialId, settingsOverride: form }
     })
-    testResult.value = { ok: true, message: `Sent via ${res.usedCredential} — ${res.messageId}` }
+    const trackingNote = res.trackingToken
+      ? ` — tracking token ${res.trackingToken} (open/click this test email, then check EmailSend for that token)`
+      : ''
+    testResult.value = { ok: true, message: `Sent via ${res.usedCredential} — ${res.messageId}${trackingNote}` }
   } catch (err: any) {
     testResult.value = { ok: false, message: err?.data?.statusMessage || 'Failed' }
   } finally {

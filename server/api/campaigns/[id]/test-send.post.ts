@@ -1,4 +1,7 @@
+import { randomUUID } from 'node:crypto'
 import { sendOne, parseHeaders } from '../../../utils/mailer'
+import { applyTracking } from '../../../utils/tracking'
+import { ensureCampaignTrackedLinks } from '../../../utils/trackedLinks'
 
 // Must match server/utils/campaignEngine.ts's MTA_RELAY_PORT.
 const MTA_RELAY_PORT = 2525
@@ -79,10 +82,48 @@ export default defineEventHandler(async (event) => {
   const from = fromName ? `"${fromName}" <${fromEmail}>` : fromEmail
 
   const baseUrl = (useRuntimeConfig().public?.baseUrl || 'http://localhost:3000').replace(/\/$/, '')
+
+  // Test sends go through the exact same tracked-link provisioning + HTML
+  // rewrite a real send would, so this is a real way to validate the whole
+  // open/click tracking pipeline (including manually-pasted Sink links —
+  // see ensureCampaignTrackedLinks) end-to-end without launching a real
+  // campaign run against a live list. Skipped entirely when tracking isn't
+  // enabled on this campaign, same as a real send.
+  let trackedHtml = settings.html
+  let testToken: string | undefined
+  if (settings.html && (settings.trackOpens || settings.trackClicks)) {
+    if (!settings.linkDomainId) {
+      throw createError({ statusCode: 400, statusMessage: 'Open/click tracking is enabled but no link domain is configured — pick one on the campaign editor (Sink section) first' })
+    }
+    const linkDomain = await prisma.linkDomain.findUnique({ where: { id: settings.linkDomainId } })
+    if (!linkDomain) {
+      throw createError({ statusCode: 400, statusMessage: 'The link domain configured for open/click tracking no longer exists — pick another one on the campaign editor first' })
+    }
+
+    const trackedLinks = await ensureCampaignTrackedLinks(id, settings.html, linkDomain.domain, {
+      trackOpens: !!settings.trackOpens,
+      trackClicks: !!settings.trackClicks
+    })
+
+    testToken = randomUUID()
+    // No runId/recipientId — this isn't a real ListRecipient/CampaignRun,
+    // just a standalone EmailSend row the tracking endpoints can still
+    // resolve back to this campaign (and that you can query directly to
+    // confirm opens/clicks are being recorded during a test).
+    await prisma.emailSend.create({ data: { token: testToken, campaignId: id, email: body.to } })
+
+    trackedHtml = applyTracking(settings.html, testToken, trackedLinks, {
+      trackOpens: !!settings.trackOpens,
+      trackClicks: !!settings.trackClicks
+    })
+  }
+
   const links = {
     unsubscribeUrl: `${baseUrl}/unsubscribe`,
     preferencesUrl: `${baseUrl}/preferences`,
-    offerUrl: settings.offerLinkUrl || undefined
+    offerUrl: settings.offerLinkUrl
+      ? (testToken ? `${settings.offerLinkUrl}${settings.offerLinkUrl.includes('?') ? '&' : '?'}t=${encodeURIComponent(testToken)}` : settings.offerLinkUrl)
+      : undefined
   }
 
   try {
@@ -97,12 +138,12 @@ export default defineEventHandler(async (event) => {
       name: body.name,
       subject: settings.subject || '(no subject)',
       text: settings.text,
-      html: settings.html,
+      html: trackedHtml,
       encoding: settings.encoding,
       headers,
       links
     })
-    return { ok: true, messageId: info.messageId, usedCredential: cred.email }
+    return { ok: true, messageId: info.messageId, usedCredential: cred.email, trackingToken: testToken }
   } catch (err: any) {
     throw createError({ statusCode: 400, statusMessage: err.message })
   }
