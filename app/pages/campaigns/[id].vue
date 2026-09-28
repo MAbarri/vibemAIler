@@ -411,7 +411,7 @@ function formatDuration(startedAt: string, endedAt: string | null) {
 // ---------- Test send ----------
 
 const testCredentials = ref<{ id: number, email: string, displayName: string, banned: boolean }[]>([])
-watch(() => form.senderListId, async (senderListId) => {
+async function refreshTestCredentials(senderListId: number | null | undefined) {
   testCredentials.value = []
   if (!senderListId) return
   // Unpaginated — sender lists here can have thousands of credentials, and
@@ -419,7 +419,8 @@ watch(() => form.senderListId, async (senderListId) => {
   // capped at 200/page.
   const res = await $fetch<{ credentials: { id: number, email: string, displayName: string }[] }>(`/api/senders/${senderListId}/active-credentials`)
   testCredentials.value = res.credentials.map(c => ({ ...c, banned: false }))
-}, { immediate: true })
+}
+watch(() => form.senderListId, senderListId => refreshTestCredentials(senderListId), { immediate: true })
 
 // Keep the saved test credential selection if it's still valid for the
 // current sender list; only fall back to the first active credential if
@@ -571,33 +572,66 @@ async function sendHelloTest() {
 // is banned outright (no cooldown/quota nuance like a live campaign send
 // gets — see server/utils/credentialHealth.ts), since the whole point of
 // running this is "which of my senders are actually working right now".
+// Driven entirely client-side (one POST per credential to
+// test-hello-one) rather than one big server-side loop, so progress can
+// be shown live as each result comes back instead of one long silent wait.
+interface HelloAllProgressRow {
+  id: number
+  email: string
+  status: 'pending' | 'running' | 'ok' | 'failed'
+  error?: string
+}
 const helloTestAllSending = ref(false)
+const helloTestAllProgress = ref<HelloAllProgressRow[]>([])
+const helloTestAllDone = computed(() => helloTestAllProgress.value.filter(r => r.status === 'ok' || r.status === 'failed').length)
+
+function sleep(ms: number) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
 async function sendHelloTestAll() {
   // eslint-disable-next-line no-alert -- deliberately blocking confirmation:
   // this can really ban real credentials, not just a dry-run preview.
   if (!confirm('This sends one test email per active credential in the selected sender list, one at a time, and BANS any credential that fails. Continue?')) return
 
+  if (testCredentials.value.length === 0) {
+    testResult.value = { ok: false, message: 'No active credentials to test.' }
+    return
+  }
+
   helloTestAllSending.value = true
   testResult.value = null
+  helloTestAllProgress.value = testCredentials.value.map(c => ({ id: c.id, email: c.email, status: 'pending' }))
+
   try {
-    const res = await $fetch<{
-      total: number
-      succeeded: number
-      failed: number
-      results: { credentialId: number, email: string, ok: boolean, error?: string, banned?: boolean }[]
-    }>(`/api/campaigns/${id.value}/test-hello-all`, {
-      method: 'POST',
-      body: { to: form.testTo, settingsOverride: form }
-    })
-    const failedList = res.results.filter(r => !r.ok).map(r => `${r.email} (${r.error})`).join('; ')
-    testResult.value = {
-      ok: res.failed === 0,
-      message: res.failed === 0
-        ? `All ${res.total} credential(s) passed.`
-        : `${res.succeeded}/${res.total} passed, ${res.failed} banned: ${failedList}`
+    for (let i = 0; i < helloTestAllProgress.value.length; i++) {
+      const row = helloTestAllProgress.value[i]!
+      row.status = 'running'
+      try {
+        const res = await $fetch<{ ok: boolean, error?: string }>(`/api/campaigns/${id.value}/test-hello-one`, {
+          method: 'POST',
+          body: { to: form.testTo, credentialId: row.id, settingsOverride: form }
+        })
+        row.status = res.ok ? 'ok' : 'failed'
+        row.error = res.error
+      } catch (err: any) {
+        row.status = 'failed'
+        row.error = err?.data?.statusMessage || 'request failed'
+      }
+      if (i < helloTestAllProgress.value.length - 1) await sleep(400)
     }
-  } catch (err: any) {
-    testResult.value = { ok: false, message: err?.data?.statusMessage || 'Failed' }
+
+    const failed = helloTestAllProgress.value.filter(r => r.status === 'failed')
+    testResult.value = {
+      ok: failed.length === 0,
+      message: failed.length === 0
+        ? `All ${helloTestAllProgress.value.length} credential(s) passed.`
+        : `${helloTestAllProgress.value.length - failed.length}/${helloTestAllProgress.value.length} passed, ${failed.length} banned.`
+    }
+    // Sender credentials list (and its "banned" state) lives on a
+    // different page — refresh the local active-credentials list here so
+    // any newly-banned credential disappears from the picker immediately.
+    await refreshTestCredentials(form.senderListId)
   } finally {
     helloTestAllSending.value = false
   }
@@ -1712,6 +1746,52 @@ async function scanBouncesNow() {
             {{ reason }}
           </li>
         </ul>
+        <div
+          v-if="helloTestAllProgress.length"
+          class="flex flex-col gap-2 rounded-md border border-default p-3"
+        >
+          <div class="flex items-center justify-between text-xs text-muted">
+            <span>Testing senders — {{ helloTestAllDone }}/{{ helloTestAllProgress.length }}</span>
+            <UProgress
+              :model-value="helloTestAllDone"
+              :max="helloTestAllProgress.length"
+              class="w-40"
+            />
+          </div>
+          <ul class="flex flex-col gap-1 max-h-56 overflow-auto">
+            <li
+              v-for="row in helloTestAllProgress"
+              :key="row.id"
+              class="flex items-center gap-2 text-sm"
+            >
+              <UIcon
+                v-if="row.status === 'pending'"
+                name="i-lucide-circle"
+                class="text-muted shrink-0"
+              />
+              <UIcon
+                v-else-if="row.status === 'running'"
+                name="i-lucide-loader-circle"
+                class="text-primary shrink-0 animate-spin"
+              />
+              <UIcon
+                v-else-if="row.status === 'ok'"
+                name="i-lucide-check-circle"
+                class="text-success shrink-0"
+              />
+              <UIcon
+                v-else
+                name="i-lucide-shield-off"
+                class="text-error shrink-0"
+              />
+              <span class="truncate">{{ row.email }}</span>
+              <span
+                v-if="row.status === 'failed' && row.error"
+                class="text-xs text-error truncate"
+              >— {{ row.error }}</span>
+            </li>
+          </ul>
+        </div>
         <UAlert
           v-if="testResult"
           :color="testResult.ok ? 'success' : 'error'"
