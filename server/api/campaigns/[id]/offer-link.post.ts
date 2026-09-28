@@ -59,7 +59,9 @@ export default defineEventHandler(async (event) => {
       url: trackingLink,
       slug: existingSlug,
       cloaking,
-      redirectWithQuery: true,
+      // Note: doesn't need to pass a `redirectWithQuery` flag — this Sink
+      // deployment always forwards the query to the destination now (see
+      // the fork's server/middleware/1.redirect.ts).
       comment: `vibemailer campaign #${campaign.id}: ${campaign.name}`,
       tags: ['vibemailer']
     })

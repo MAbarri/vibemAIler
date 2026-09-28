@@ -107,7 +107,10 @@ export async function ensureCampaignTrackedLinks(
       const result = await createOrUpdateSinkLink(domain, sinkToken, {
         url,
         cloaking: false,
-        redirectWithQuery: true,
+        // Note: doesn't need to pass a `redirectWithQuery` flag — this
+        // Sink deployment always forwards the query to the destination
+        // now (see the fork's server/middleware/1.redirect.ts), regardless
+        // of anything set on the link itself.
         comment: `vibemailer campaign #${campaignId} (${kind.toLowerCase()} tracking)`,
         tags: ['vibemailer', kind.toLowerCase()]
       })

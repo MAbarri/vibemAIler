@@ -13,13 +13,6 @@ export interface SinkLinkInput {
   cloaking?: boolean
   comment?: string
   tags?: string[]
-  // Forwards the incoming short-link request's querystring onto the
-  // destination URL (Sink's own `redirectWithQuery` link field). Used for
-  // per-recipient email tracking — the tracking system appends `?t=<token>`
-  // to the short link at send time; our Sink fork strips that specific key
-  // back out before it reaches the real destination, while still recording
-  // it in the `link.clicked` webhook payload.
-  redirectWithQuery?: boolean
 }
 
 export interface SinkLinkResult {
@@ -66,8 +59,7 @@ export async function createOrUpdateSinkLink(domain: string, token: string, inpu
     ...(input.slug ? { slug: input.slug } : {}),
     cloaking: input.cloaking ?? true,
     ...(input.comment ? { comment: input.comment } : {}),
-    ...(input.tags ? { tags: input.tags } : {}),
-    ...(input.redirectWithQuery !== undefined ? { redirectWithQuery: input.redirectWithQuery } : {})
+    ...(input.tags ? { tags: input.tags } : {})
   }
 
   const res = input.slug
