@@ -358,6 +358,7 @@ function logIcon(level: string) {
     case 'ok': return { icon: 'i-lucide-check', color: 'text-success' }
     case 'error': return { icon: 'i-lucide-x', color: 'text-error' }
     case 'banned': return { icon: 'i-lucide-shield-off', color: 'text-error font-semibold' }
+    case 'cooldown': return { icon: 'i-lucide-timer', color: 'text-warning' }
     case 'monitor': return { icon: 'i-lucide-inbox', color: 'text-primary' }
     case 'monitor-error': return { icon: 'i-lucide-triangle-alert', color: 'text-warning' }
     case 'batch': return { icon: 'i-lucide-package', color: 'text-muted italic' }
@@ -369,6 +370,7 @@ function logText(l: LogEntry) {
   if (l.level === 'monitor') return `monitor copy → ${l.toEmail} (via ${l.credentialEmail}) — ${l.note}`
   if (l.level === 'monitor-error') return `monitor copy FAILED → ${l.toEmail} (via ${l.credentialEmail}) — ${l.error}`
   if (l.level === 'banned') return `${l.credentialEmail} — ${l.note} — ${l.error}`
+  if (l.level === 'cooldown') return `${l.credentialEmail} — ${l.note}`
   if (l.level === 'ok') return `${l.toEmail} (via ${l.credentialEmail})`
   return `${l.toEmail} (via ${l.credentialEmail}) — ${l.error}`
 }
@@ -460,6 +462,107 @@ const testSendDisabledReasons = computed(() => {
   reasons.push(...mtaIncompleteReasons.value)
   return reasons
 })
+
+// ---------- Hello test (deliverability check with no template content) ----------
+// Deliberately hardcoded, generic filler — randomly assembled so consecutive
+// test sends differ structurally (subject phrasing, which/how-many body
+// sentences, whether a bullet list is present), not just a random suffix
+// appended to otherwise-identical content. The point is to isolate whether
+// deliverability issues come from the campaign's own template content vs.
+// the sending setup itself (credential/domain/IP reputation) — so this is
+// plain text only, no links/images/tracking, nothing template-related.
+function pick<T>(arr: T[]): T {
+  return arr[Math.floor(Math.random() * arr.length)]!
+}
+function shuffle<T>(arr: T[]): T[] {
+  const copy = [...arr]
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[copy[i], copy[j]] = [copy[j]!, copy[i]!]
+  }
+  return copy
+}
+
+const HELLO_GREETINGS = ['Hello there', 'Hi', 'Hey', 'Good day', 'Greetings']
+const HELLO_TOPICS = ['a quick note', 'checking in', 'a small update', 'just saying hi', 'a friendly hello']
+const HELLO_SUBJECT_TEMPLATES = [
+  (g: string, t: string) => `${g} — ${t}`,
+  (g: string, t: string) => `${t.charAt(0).toUpperCase()}${t.slice(1)}: ${g.toLowerCase()}`,
+  (g: string, t: string) => `${g}, ${t}`,
+  (g: string, _t: string) => `${g}!`,
+  (_g: string, t: string) => `${t.charAt(0).toUpperCase()}${t.slice(1)}`
+]
+const HELLO_OPENERS = [
+  'Hope this finds you well.',
+  'Hope you\'re having a good week.',
+  'Just wanted to drop a quick line.',
+  'Sending a short note your way.'
+]
+const HELLO_BODY_SENTENCES = [
+  'This is a short, plain test message.',
+  'Nothing special here, just a simple check.',
+  'This message doesn\'t contain any links or images.',
+  'It\'s meant to be as plain and minimal as possible.',
+  'No attachments, no tracking, nothing fancy.',
+  'Just a handful of ordinary sentences.'
+]
+const HELLO_BULLET_ITEMS = ['Plain text', 'No links', 'No images', 'No tracking', 'Nothing fancy']
+const HELLO_CLOSERS = [
+  'Talk soon.',
+  'Have a great day.',
+  'Take care.',
+  'Best.',
+  'Thanks for reading.'
+]
+const HELLO_SIGNATURES = ['Alex', 'Sam', 'Jordan', 'Taylor', 'Morgan']
+
+function generateHelloEmail(): { subject: string, text: string } {
+  const greeting = pick(HELLO_GREETINGS)
+  const topic = pick(HELLO_TOPICS)
+  const subject = pick(HELLO_SUBJECT_TEMPLATES)(greeting, topic)
+
+  const bodySentences = shuffle(HELLO_BODY_SENTENCES).slice(0, 1 + Math.floor(Math.random() * 3))
+  const includeBullets = Math.random() < 0.5
+  const bullets = includeBullets
+    ? `\n\n${shuffle(HELLO_BULLET_ITEMS).slice(0, 2 + Math.floor(Math.random() * 2)).map(i => `- ${i}`).join('\n')}`
+    : ''
+
+  const text = [
+    `${greeting},`,
+    '',
+    pick(HELLO_OPENERS),
+    bodySentences.join(' '),
+    `${bullets}`,
+    '',
+    `${pick(HELLO_CLOSERS)}`,
+    pick(HELLO_SIGNATURES)
+  ].filter(line => line !== '').join('\n')
+
+  return { subject, text }
+}
+
+const helloTestSending = ref(false)
+
+async function sendHelloTest() {
+  helloTestSending.value = true
+  testResult.value = null
+  try {
+    const { subject, text } = generateHelloEmail()
+    const res = await $fetch<{ ok: boolean, messageId: string, usedCredential: string }>(`/api/campaigns/${id.value}/test-send`, {
+      method: 'POST',
+      body: {
+        to: form.testTo,
+        credentialId: form.testCredentialId,
+        settingsOverride: { subject, text, html: null, trackOpens: false, trackClicks: false }
+      }
+    })
+    testResult.value = { ok: true, message: `Sent hello test via ${res.usedCredential} — ${res.messageId} (subject: "${subject}")` }
+  } catch (err: any) {
+    testResult.value = { ok: false, message: err?.data?.statusMessage || 'Failed' }
+  } finally {
+    helloTestSending.value = false
+  }
+}
 
 const activeTab = ref('text')
 
@@ -1497,14 +1600,32 @@ watch(logsSelectedVmta, () => {
             />
           </UFormField>
         </div>
-        <UButton
-          :loading="testSending"
-          :disabled="!form.testTo || !form.testCredentialId || mtaModeIncomplete"
-          class="self-start"
-          @click="sendTest"
-        >
-          Send test email
-        </UButton>
+        <div class="flex flex-wrap gap-2">
+          <UButton
+            :loading="testSending"
+            :disabled="!form.testTo || !form.testCredentialId || mtaModeIncomplete"
+            class="self-start"
+            @click="sendTest"
+          >
+            Send test email
+          </UButton>
+          <UButton
+            :loading="helloTestSending"
+            :disabled="!form.testTo || !form.testCredentialId || mtaModeIncomplete"
+            variant="soft"
+            color="neutral"
+            class="self-start"
+            @click="sendHelloTest"
+          >
+            Send hello test
+          </UButton>
+        </div>
+        <p class="text-xs text-muted -mt-2">
+          "Send hello test" ignores this campaign's subject/text/HTML entirely and sends a short,
+          randomly-varied plain-text "hello" message instead (no links, images, or tracking) — use
+          it to check deliverability of your sending setup (credential/domain/IP) independent of
+          your actual template content.
+        </p>
         <ul
           v-if="testSendDisabledReasons.length"
           class="text-xs text-warning flex flex-col gap-0.5 -mt-2"

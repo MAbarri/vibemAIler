@@ -86,6 +86,19 @@ model SenderCredential {
   bannedReason String?
   bannedError  String?
   bannedAt     DateTime?
+
+  // Soft, self-healing exclusion — distinct from `banned` (permanent,
+  // manual-unban-only). Set on transient/quota-type send failures (SMTP 421
+  // connection-slot exhaustion, Gmail "daily sending limit exceeded", a
+  // PMTA `quota-issues` bounce, etc — see server/utils/credentialHealth.ts).
+  // `cooldownUntil` in the past/null means not currently cooling down.
+  // `cooldownSeconds` remembers the length of the last-applied cooldown so
+  // the next qualifying failure can double it (escalating backoff); reset
+  // to null the moment a send through this credential succeeds.
+  cooldownUntil   DateTime?
+  cooldownReason  String?
+  cooldownSeconds Int?
+
   createdAt    DateTime   @default(now())
   senderList   SenderList @relation(fields: [senderListId], references: [id], onDelete: Cascade)
   mtaVmtas     MtaVmta[]
@@ -205,7 +218,7 @@ model LinkDomain {
 model CampaignLog {
   id              Int      @id @default(autoincrement())
   campaignId      Int
-  level           String // ok | error | banned | monitor | monitor-error | batch
+  level           String // ok | error | banned | cooldown | monitor | monitor-error | batch
   toEmail         String?
   credentialEmail String?
   messageId       String?
@@ -390,6 +403,15 @@ model MtaServer {
   // Managed either directly, or via the Campaign editor's "Add trusted IP"
   // fix-flow when sending through this server from an untrusted app IP.
   trustedRelayIps String @default("") @db.Text
+
+  // Incremental-scan bookmark for the PMTA bounce-log poller (see
+  // server/utils/pmtaBounceScanner.ts) — only bounce CSV lines from files
+  // modified after this timestamp are re-processed on the next scan, so a
+  // recurring `quota-issues` bounce doesn't get applied to the matching
+  // SenderCredential over and over on every poll. Null means "never
+  // scanned yet" (the first scan after install/creation looks back a fixed
+  // window instead — see the scanner for the exact value).
+  lastBounceScanAt DateTime?
 
   vmtas MtaVmta[]
 

@@ -21,7 +21,9 @@ export default defineEventHandler(async (event) => {
         banned: true,
         bannedReason: true,
         bannedError: true,
-        bannedAt: true
+        bannedAt: true,
+        cooldownUntil: true,
+        cooldownReason: true
       }
     }),
     prisma.senderCredential.count({ where: { senderListId: id } })

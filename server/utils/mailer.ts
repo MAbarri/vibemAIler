@@ -109,16 +109,78 @@ export async function sendOne({ smtp, credential, from, to, name, subject, text,
   return transporter.sendMail(mail)
 }
 
+export type SendFailureCategory =
+  // Real, provider-side account suspension/lockout, or bad login
+  // credentials — nothing about this self-heals; requires a human to fix
+  // the password or manually Unban once the underlying issue is resolved.
+  | 'ban'
+  // Provider-side sending quota/rate exhausted (Gmail's daily cap, generic
+  // "550 ... quota/limit" wording) — self-heals given enough time; handled
+  // via the escalating cooldown in server/utils/credentialHealth.ts rather
+  // than a permanent ban.
+  | 'quota'
+  // Transient connection/rate-limit issue at the SMTP-session level (421
+  // "out of connection slots", "too many connections", "try again later")
+  // — typically clears up within seconds to minutes, same cooldown
+  // mechanism as 'quota' but expected to resolve much faster in practice.
+  | 'connection'
+  // A permanent, recipient-specific rejection (bad/nonexistent address,
+  // full mailbox, content/policy rejection) — not the credential's fault
+  // at all, and retrying on a different credential would fail identically,
+  // so this is never requeued.
+  | 'recipient-rejected'
+  // Anything else — network blips, timeouts, unrecognized codes. Requeued
+  // for another attempt, but doesn't apply any cooldown to the credential
+  // itself (we don't have enough signal to blame the credential).
+  | 'transient'
+
+export interface SendFailureClassification {
+  category: SendFailureCategory
+  reason: string
+}
+
 /**
- * Heuristically decides whether a send failure means the *credential itself*
- * is done for (banned/suspended/blocked, or has bad login credentials) as
- * opposed to a per-recipient problem (bad address, mailbox full, etc).
+ * Classifies a send failure into one of SendFailureCategory, so the engine
+ * can decide: permanently ban the credential, apply a self-healing
+ * cooldown to it, drop the recipient for good (their problem, not the
+ * credential's), or just requeue for a different credential/attempt.
+ *
+ * Order matters — checked most-specific-and-severe first:
+ *   1. Explicit ban/suspension wording, or auth failure (EAUTH) → 'ban'.
+ *   2. Daily-quota-type wording (works even on a 550, which is technically
+ *      a "permanent" SMTP code, but Gmail's daily cap is not actually
+ *      permanent — it resets) → 'quota'.
+ *   3. 421 (SMTP's transient/4xx family) → 'connection', UNLESS it also
+ *      matched the ban wording above (e.g. some providers phrase a real
+ *      suspension as a 421 — rare, but the wording check already caught it
+ *      first).
+ *   4. Any other 5xx → 'recipient-rejected' (permanent, per-recipient).
+ *   5. Everything else → 'transient'.
  */
-export function isCredentialBanError(err: any): boolean {
-  if (!err) return false
-  const msg = String(err.message || '').toLowerCase()
-  if (/banned|blacklist|suspended|blocked|account\s*(is\s*)?lock/i.test(msg)) return true
-  if (err.code === 'EAUTH') return true
-  if (Number(err.responseCode) === 421) return true
-  return false
+export function classifySendError(err: any): SendFailureClassification {
+  if (!err) return { category: 'transient', reason: 'unknown error' }
+  const message = String(err.message || '')
+  const lower = message.toLowerCase()
+  const responseCode = Number(err.responseCode)
+
+  if (/banned|blacklist|suspended|blocked|account\s*(is\s*)?lock/i.test(lower)) {
+    return { category: 'ban', reason: message }
+  }
+  if (err.code === 'EAUTH') {
+    return { category: 'ban', reason: message || 'authentication failed' }
+  }
+
+  if (/daily\s+user\s+sending\s+limit|sending\s+limit\s+exceeded|quota\s+exceeded|5\.4\.5/i.test(lower)) {
+    return { category: 'quota', reason: message }
+  }
+
+  if (responseCode === 421 || /connection\s+slots|too\s+many\s+connections|try\s+again\s+later/i.test(lower)) {
+    return { category: 'connection', reason: message }
+  }
+
+  if (responseCode >= 500 && responseCode < 600) {
+    return { category: 'recipient-rejected', reason: message }
+  }
+
+  return { category: 'transient', reason: message || 'send failed' }
 }

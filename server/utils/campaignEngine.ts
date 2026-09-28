@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { sendOne, parseHeaders, isCredentialBanError } from './mailer'
+import { sendOne, parseHeaders, classifySendError } from './mailer'
+import { recordCredentialFailure, recordCredentialSuccess, isCoolingDown } from './credentialHealth'
 import { registerJob, getJobController, unregisterJob } from './activeJobs'
 import { applyTracking, type TrackedLinkMaps as CampaignTrackedLinkMaps } from './tracking'
 import { ensureCampaignTrackedLinks } from './trackedLinks'
@@ -64,6 +65,13 @@ interface EngineCredential {
   email: string
   pass: string
   displayName: string
+  // Loaded fresh at start()/resume() and checked live against Date.now() in
+  // the round-robin picker (see runOneBatch) — not just filtered out once
+  // up front — so a credential automatically becomes eligible again the
+  // instant its cooldown window passes, even mid-run. Distinct from
+  // `banned` (which resolveCredentials already excludes from `rows`
+  // entirely — a banned credential never even makes it into this list).
+  cooldownUntil?: Date | null
   // Set when sendVia === 'mta' — this credential's matching MtaVmta name on
   // each selected server (keyed by MtaServer.id), tagged onto each message
   // as an X-Virtual-MTA header so PMTA routes it through the right relay
@@ -90,7 +98,23 @@ export interface EngineRecipient {
   id?: number
   email: string
   name?: string
+  // Total send attempts made so far, across every credential this
+  // recipient has been (re)assigned to after a requeue-worthy failure
+  // (ban/quota/connection/transient — never for 'recipient-rejected',
+  // which isn't requeued at all). Capped at MAX_SEND_ATTEMPTS in
+  // runOneBatch — once exhausted, the recipient is logged as a final
+  // failure and dropped rather than requeued again.
+  attempts?: number
 }
+
+/** Total attempts (across however many different credentials) before a
+ * recipient's failing send is given up on for good, rather than requeued
+ * yet again. Deliberately small and not campaign-configurable for now —
+ * this only matters for genuinely flaky/transient failures; a real
+ * permanent problem (bad address, content rejection) never reaches this
+ * cap at all since 'recipient-rejected' failures aren't requeued in the
+ * first place. */
+const MAX_SEND_ATTEMPTS = 3
 
 /** Campaigns paused before `retryQueue`/`recipients` carried anything beyond
  * a bare email string persist that old shape in the DB (Campaign.retryQueue
@@ -101,7 +125,8 @@ function normalizeRecipients(raw: unknown): EngineRecipient[] {
   return raw.map((r): EngineRecipient => {
     if (typeof r === 'string') return { email: r }
     if (r && typeof r === 'object' && 'email' in r && typeof (r as { email: unknown }).email === 'string') {
-      return r as EngineRecipient
+      const rec = r as EngineRecipient
+      return { ...rec, attempts: typeof rec.attempts === 'number' ? rec.attempts : 0 }
     }
     return { email: '' }
   }).filter(r => r.email)
@@ -224,7 +249,7 @@ async function resolveCredentials(settings: CampaignSettings): Promise<EngineCre
   }
 
   if (settings.sendVia !== 'mta') {
-    return rows.map(r => ({ id: r.id, email: r.email, pass: r.password, displayName: r.displayName }))
+    return rows.map(r => ({ id: r.id, email: r.email, pass: r.password, displayName: r.displayName, cooldownUntil: r.cooldownUntil }))
   }
 
   // Each credential needs its own matching VMTA on *every* selected MTA
@@ -267,6 +292,7 @@ async function resolveCredentials(settings: CampaignSettings): Promise<EngineCre
     email: r.email,
     pass: r.password,
     displayName: r.displayName,
+    cooldownUntil: r.cooldownUntil,
     vmtaNameByServer: Object.fromEntries(vmtaNameByCredential.get(r.id) || [])
   }))
 }
@@ -438,6 +464,17 @@ function resolveSendTarget(
   return { smtp: { ...state.smtp, proxy: proxyUrl } }
 }
 
+/** Pushes a recipient back onto retryQueue for another attempt on a
+ * different credential, incrementing its attempts counter — unless it's
+ * already exhausted MAX_SEND_ATTEMPTS, in which case it's dropped for good
+ * (returns false so the caller can log a final "gave up" message). */
+function requeueOrDrop(state: EngineState, recipient: EngineRecipient): boolean {
+  const attempts = (recipient.attempts ?? 0) + 1
+  if (attempts >= MAX_SEND_ATTEMPTS) return false
+  state.retryQueue.push({ ...recipient, attempts })
+  return true
+}
+
 async function runOneBatch(campaignId: number, settings: CampaignSettings, state: EngineState): Promise<number> {
   const credCount = state.credentials.length
   const baseUrl = (useRuntimeConfig().public?.baseUrl || 'http://localhost:3000').replace(/\/$/, '')
@@ -459,12 +496,15 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
     for (let i = 0; i < credCount; i++) {
       const idx = (state.rrPointer + i) % credCount
       const cred = state.credentials[idx]!
-      if ((state.credentialQuota[cred.id] ?? 0) > 0) {
+      // Checked live against Date.now() (not just filtered once at
+      // start/resume) so a credential automatically becomes eligible again
+      // the instant its cooldown window passes, even mid-run.
+      if ((state.credentialQuota[cred.id] ?? 0) > 0 && !isCoolingDown(cred.cooldownUntil)) {
         found = idx
         break
       }
     }
-    if (found === -1) break // every credential is out of quota
+    if (found === -1) break // every credential is out of quota or cooling down
 
     const cred = state.credentials[found]!
     state.rrPointer = (found + 1) % credCount
@@ -526,6 +566,10 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
           links
         })
         state.sentCount++
+        // A clean send clears any accumulated cooldown backoff on this
+        // credential — whatever was causing previous failures (if any) has
+        // evidently resolved.
+        await recordCredentialSuccess(cred.id)
         // Capture the checkpoint count immediately after incrementing, before any
         // `await` (including the log write below) — addLog() is a real async DB
         // write here (unlike the old in-memory version), so it yields to the event
@@ -567,13 +611,20 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
         }
       } catch (err: any) {
         state.failedCount++
-        await addLog(campaignId, { level: 'error', toEmail: to.email, credentialEmail: cred.email, error: err.message })
+        const classification = classifySendError(err)
+        await addLog(campaignId, {
+          level: 'error',
+          toEmail: to.email,
+          credentialEmail: cred.email,
+          error: err.message,
+          note: `classified as: ${classification.category}`
+        })
 
-        if (isCredentialBanError(err)) {
+        if (classification.category === 'ban') {
           state.credentialQuota[cred.id] = 0
           await prisma.senderCredential.updateMany({
             where: { id: cred.id, banned: false },
-            data: { banned: true, bannedReason: 'auto-detected send failure', bannedError: err.message, bannedAt: new Date() }
+            data: { banned: true, bannedReason: classification.reason, bannedError: err.message, bannedAt: new Date() }
           })
           await addLog(campaignId, {
             level: 'banned',
@@ -582,9 +633,60 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
             note: 'credential banned — excluded from the rest of this run and future runs'
           })
 
+          requeueOrDrop(state, to)
           const abandoned = tos.slice(i + 1)
-          if (abandoned.length) state.retryQueue.push(...abandoned)
+          if (abandoned.length) state.retryQueue.push(...abandoned.map(r => ({ ...r })))
           break // stop sending more on this now-dead credential
+        }
+
+        if (classification.category === 'quota' || classification.category === 'connection') {
+          const result = await recordCredentialFailure(cred.id, classification.category, classification.reason)
+          // Sync in-memory immediately — `cred` is the same object stored
+          // in state.credentials, so the live cooldown check in the
+          // round-robin picker sees this without waiting for the next
+          // start()/resume() to reload credentials from the DB.
+          cred.cooldownUntil = result.cooldownUntil
+
+          await addLog(campaignId, {
+            level: 'cooldown',
+            credentialEmail: cred.email,
+            error: err.message,
+            note: result.excluded
+              ? `credential cooling down for ~${result.cooldownSeconds / 2}s (until ${result.cooldownUntil?.toISOString()}) — not banned, will resume automatically`
+              : 'transient quota/connection failure — retrying, not yet excluding this credential (will exclude if it recurs)'
+          })
+
+          const requeued = requeueOrDrop(state, to)
+          if (!requeued) {
+            await addLog(campaignId, { level: 'error', toEmail: to.email, note: `gave up after ${MAX_SEND_ATTEMPTS} attempts across different credentials` })
+          }
+          // Stop assigning the rest of this wave's recipients to this
+          // credential too — even on an unarmed first strike, retrying the
+          // exact same overloaded/rate-limited connection again in the
+          // same synchronous burst is unlikely to help; the next
+          // batch/wave will reconsider it naturally (its quota isn't
+          // touched here, only `cooldownUntil` gates it, and that's only
+          // set once actually excluded).
+          const abandoned = tos.slice(i + 1)
+          if (abandoned.length) state.retryQueue.push(...abandoned.map(r => ({ ...r })))
+          break
+        }
+
+        if (classification.category === 'recipient-rejected') {
+          // Not the credential's fault at all — a different credential
+          // would fail identically, so this is never requeued. The
+          // credential itself is fine; keep sending to the rest of this
+          // wave on it normally (no break).
+          continue
+        }
+
+        // 'transient' — no evidence this is the credential's fault, so
+        // don't touch its cooldown state at all. Just requeue this one
+        // recipient for another attempt and keep going on this same
+        // credential for the rest of the wave.
+        const requeued = requeueOrDrop(state, to)
+        if (!requeued) {
+          await addLog(campaignId, { level: 'error', toEmail: to.email, note: `gave up after ${MAX_SEND_ATTEMPTS} attempts across different credentials` })
         }
       }
     }
@@ -620,6 +722,27 @@ async function runLoop(campaignId: number, settings: CampaignSettings, state: En
       const batchNumber = Math.ceil(totalProcessedSoFar / settings.batchSize) || 1
       const totalBatches = Math.ceil(state.recipients.length / settings.batchSize)
       if (processed === 0) {
+        // Distinguish a genuinely stuck run (every credential is
+        // permanently out of quota, e.g. all banned or all exhausted their
+        // perCredential cap) from a merely temporary stall (every
+        // remaining credential still has quota left but happens to be
+        // cooling down right now — see credentialHealth.ts). The latter
+        // should NOT finalize the campaign as done; it should just wait
+        // for the shortest cooldown to clear and try again.
+        const coolingWithQuota = state.credentials.filter(
+          c => (state.credentialQuota[c.id] ?? 0) > 0 && isCoolingDown(c.cooldownUntil)
+        )
+        if (coolingWithQuota.length > 0) {
+          const earliestWakeMs = Math.min(...coolingWithQuota.map(c => c.cooldownUntil!.getTime()))
+          const waitMs = Math.max(1000, Math.min(earliestWakeMs - Date.now(), 30000))
+          await addLog(campaignId, {
+            level: 'batch',
+            note: `All available credentials are cooling down right now (${coolingWithQuota.length} affected) — waiting ~${Math.round(waitMs / 1000)}s before retrying`
+          })
+          await sleep(waitMs)
+          continue
+        }
+
         await finalize(campaignId, state, 'done')
         return
       }

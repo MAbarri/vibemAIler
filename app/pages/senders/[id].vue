@@ -14,6 +14,13 @@ interface CredentialRow {
   bannedReason: string | null
   bannedError: string | null
   bannedAt: string | null
+  // Soft, self-healing exclusion — distinct from banned (see
+  // server/utils/credentialHealth.ts). Non-null cooldownUntil doesn't
+  // necessarily mean "currently excluded" — a credential can be armed
+  // (first-strike, cooldownReason set) without cooldownUntil actually
+  // being in the future yet; only a future cooldownUntil means excluded.
+  cooldownUntil: string | null
+  cooldownReason: string | null
 }
 
 const page = ref(1)
@@ -99,6 +106,23 @@ async function unban(cred: CredentialRow) {
   } catch (err: any) {
     toast.add({ title: 'Unban failed', description: err?.data?.statusMessage, color: 'error' })
   }
+}
+
+// A credential can be "armed" (cooldownReason set, from a first-strike
+// failure) without actually being excluded yet — see
+// server/utils/credentialHealth.ts's escalation policy. Only a
+// cooldownUntil that's still in the future means it's genuinely excluded
+// from sending right now.
+function isCoolingDown(cred: CredentialRow): boolean {
+  return !!cred.cooldownUntil && new Date(cred.cooldownUntil).getTime() > Date.now()
+}
+function cooldownRemaining(cred: CredentialRow): string {
+  if (!cred.cooldownUntil) return ''
+  const ms = new Date(cred.cooldownUntil).getTime() - Date.now()
+  if (ms <= 0) return '0s'
+  const seconds = Math.ceil(ms / 1000)
+  if (seconds < 60) return `${seconds}s`
+  return `${Math.ceil(seconds / 60)}m`
 }
 
 const unbanningAll = ref(false)
@@ -277,6 +301,17 @@ const columns: TableColumn<CredentialRow>[] = [
               Banned
             </UBadge>
           </UTooltip>
+          <UTooltip
+            v-else-if="isCoolingDown(row.original)"
+            :text="row.original.cooldownReason || 'Cooling down'"
+          >
+            <UBadge
+              color="warning"
+              variant="subtle"
+            >
+              Cooling down ({{ cooldownRemaining(row.original) }})
+            </UBadge>
+          </UTooltip>
           <UBadge
             v-else
             color="success"
@@ -295,6 +330,15 @@ const columns: TableColumn<CredentialRow>[] = [
               @click="unban(row.original)"
             >
               Unban
+            </UButton>
+            <UButton
+              v-else-if="row.original.cooldownReason"
+              size="xs"
+              variant="soft"
+              color="warning"
+              @click="unban(row.original)"
+            >
+              Clear cooldown
             </UButton>
             <UButton
               icon="i-lucide-trash-2"
