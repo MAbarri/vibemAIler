@@ -553,7 +553,7 @@ async function sendHelloTest() {
       body: {
         to: form.testTo,
         credentialId: form.testCredentialId,
-        settingsOverride: { subject, text, html: null, trackOpens: false, trackClicks: false }
+        settingsOverride: { ...form, subject, text, html: null, trackOpens: false, trackClicks: false }
       }
     })
     testResult.value = { ok: true, message: `Sent hello test via ${res.usedCredential} — ${res.messageId} (subject: "${subject}")` }
@@ -1160,6 +1160,28 @@ async function refreshLogs() {
 watch(logsSelectedVmta, () => {
   if (logsModalServer.value) refreshLogs()
 })
+
+const scanningBounces = ref(false)
+async function scanBouncesNow() {
+  if (!logsModalServer.value) return
+  scanningBounces.value = true
+  try {
+    const res = await $fetch<{ scanned: boolean, quotaHits: number }>(`/api/mta-servers/${logsModalServer.value.id}/scan-bounces`, {
+      method: 'POST'
+    })
+    toast.add({
+      title: res.quotaHits > 0
+        ? `Applied cooldowns for ${res.quotaHits} quota-issues bounce${res.quotaHits === 1 ? '' : 's'}`
+        : 'Scan complete — no new quota-issues bounces found',
+      color: 'success'
+    })
+    await refreshLogs()
+  } catch (err) {
+    toast.add({ title: 'Scan failed', description: (err as { data?: { statusMessage?: string } })?.data?.statusMessage, color: 'error' })
+  } finally {
+    scanningBounces.value = false
+  }
+}
 </script>
 
 <template>
@@ -2331,7 +2353,7 @@ watch(logsSelectedVmta, () => {
     <UModal
       :open="!!logsModalServer"
       :title="`Bounce logs — ${logsModalServer?.name ?? ''}`"
-      description="Last 500 bounce records (last 24h) from PMTA's accounting CSVs — includes the exact SMTP failure reason per bounce"
+      description="Last 500 bounce records (last 24h) from PMTA's accounting CSVs — includes the exact SMTP failure reason per bounce. 'Refresh' just re-displays the raw lines below; 'Scan now' actually re-runs the same quota-issues cooldown check the background job does every 15 minutes, applying it immediately instead of waiting."
       :ui="{ content: 'max-w-4xl' }"
       @update:open="(v) => { if (!v) logsModalServer = null }"
     >
@@ -2353,6 +2375,16 @@ watch(logsSelectedVmta, () => {
               @click="refreshLogs"
             >
               Refresh
+            </UButton>
+            <UButton
+              icon="i-lucide-search-check"
+              variant="soft"
+              color="warning"
+              size="sm"
+              :loading="scanningBounces"
+              @click="scanBouncesNow"
+            >
+              Scan now
             </UButton>
             <span class="text-xs text-muted ml-auto">{{ logsLines.length }} line{{ logsLines.length === 1 ? '' : 's' }}</span>
           </div>
