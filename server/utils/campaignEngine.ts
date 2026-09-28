@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { sendOne, parseHeaders, isCredentialBanError } from './mailer'
 import { registerJob, getJobController, unregisterJob } from './activeJobs'
-import { applyTracking } from './tracking'
+import { applyTracking, type TrackedLinkMaps as CampaignTrackedLinkMaps } from './tracking'
+import { ensureCampaignTrackedLinks } from './trackedLinks'
 
 export type RecipientFilter = 'all' | 'excludeUnsubscribed' | 'openersOnly' | 'clickersOnly'
 
@@ -133,6 +134,11 @@ interface EngineState {
   sentCount: number
   failedCount: number
   skippedCount: number
+  /** Sink short-link lookup for this run's HTML body, keyed by original
+   * href/src — provisioned once per start()/resume() (see
+   * ensureCampaignTrackedLinks), not per recipient. Empty maps when
+   * tracking is off or there's no HTML body. */
+  trackedLinks: CampaignTrackedLinkMaps
   /** The CampaignRun row this run's progress should be checkpointed against.
    * Set by startCampaign() (new run) or resumeCampaign() (continues the
    * still-open run created by the last start()). Undefined only if no run
@@ -337,9 +343,9 @@ async function buildTrackedHtml(
   runId: number | undefined,
   settings: CampaignSettings,
   recipient: EngineRecipient,
-  baseUrl: string
-): Promise<string | undefined> {
-  if (!settings.html || (!settings.trackOpens && !settings.trackClicks)) return settings.html
+  trackedLinks: CampaignTrackedLinkMaps
+): Promise<{ html: string | undefined, token?: string }> {
+  if (!settings.html || (!settings.trackOpens && !settings.trackClicks)) return { html: settings.html }
 
   // Prefer the id already resolved in resolveRecipients() to avoid a
   // redundant lookup by email for every single send; only falls back to a
@@ -357,10 +363,11 @@ async function buildTrackedHtml(
   const token = randomUUID()
   await prisma.emailSend.create({ data: { token, campaignId, runId, recipientId, email: recipient.email } })
 
-  return applyTracking(settings.html, token, baseUrl, {
+  const html = applyTracking(settings.html, token, trackedLinks, {
     trackOpens: !!settings.trackOpens,
     trackClicks: !!settings.trackClicks
   })
+  return { html, token }
 }
 
 async function persistProgress(campaignId: number, state: EngineState, status?: string, errorMessage?: string) {
@@ -434,13 +441,9 @@ function resolveSendTarget(
 async function runOneBatch(campaignId: number, settings: CampaignSettings, state: EngineState): Promise<number> {
   const credCount = state.credentials.length
   const baseUrl = (useRuntimeConfig().public?.baseUrl || 'http://localhost:3000').replace(/\/$/, '')
-  const links = {
+  const baseLinks = {
     unsubscribeUrl: `${baseUrl}/unsubscribe`,
-    preferencesUrl: `${baseUrl}/preferences`,
-    // Same shortened offer link for every recipient in this run — generated
-    // once, up front, in the campaign editor (see offer-link.post.ts), not
-    // per-recipient.
-    offerUrl: settings.offerLinkUrl || undefined
+    preferencesUrl: `${baseUrl}/preferences`
   }
 
   const assignments: { to: EngineRecipient, credIndex: number }[] = []
@@ -499,7 +502,16 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
       if (vmtaName) headers['X-Virtual-MTA'] = vmtaName
       else delete headers['X-Virtual-MTA']
       try {
-        const trackedHtml = await buildTrackedHtml(campaignId, state.runId, settings, to, baseUrl)
+        const { html: trackedHtml, token } = await buildTrackedHtml(campaignId, state.runId, settings, to, state.trackedLinks)
+        // The offer link is the same shortened Sink URL for every recipient
+        // (generated once, up front, in the campaign editor — see
+        // offer-link.post.ts), but each recipient's own EmailSend token is
+        // still appended here so a click on it is attributable, same as any
+        // other tracked link in the body.
+        const offerUrl = settings.offerLinkUrl
+          ? (token ? `${settings.offerLinkUrl}${settings.offerLinkUrl.includes('?') ? '&' : '?'}t=${encodeURIComponent(token)}` : settings.offerLinkUrl)
+          : undefined
+        const links = { ...baseLinks, offerUrl }
         const info = await sendOne({
           smtp,
           credential: cred,
@@ -671,6 +683,29 @@ async function resolveMtaServersAudit(settings: CampaignSettings): Promise<{ id:
   return { id: ids[0] ?? null, name: orderedNames.length > 0 ? orderedNames.join(', ') : null }
 }
 
+/** Provisions this run's Sink tracked links (see ensureCampaignTrackedLinks)
+ * and returns the lookup maps buildTrackedHtml/applyTracking need. Requires
+ * a linkDomainId when tracking is on — same domain used for the offer link,
+ * generalized here to "the domain used for this campaign's Sink-shortened
+ * template links". */
+async function resolveTrackedLinks(campaignId: number, settings: CampaignSettings): Promise<CampaignTrackedLinkMaps> {
+  if (!settings.trackOpens && !settings.trackClicks) return { clickLinks: {}, openLinks: {} }
+  if (!settings.html) return { clickLinks: {}, openLinks: {} }
+
+  if (!settings.linkDomainId) {
+    throw new Error('Open/click tracking is enabled but no link domain is configured — pick one on the campaign editor (Sink section) first')
+  }
+  const linkDomain = await prisma.linkDomain.findUnique({ where: { id: settings.linkDomainId } })
+  if (!linkDomain) {
+    throw new Error('The link domain configured for open/click tracking no longer exists — pick another one on the campaign editor first')
+  }
+
+  return ensureCampaignTrackedLinks(campaignId, settings.html, linkDomain.domain, {
+    trackOpens: !!settings.trackOpens,
+    trackClicks: !!settings.trackClicks
+  })
+}
+
 export async function startCampaign(campaignId: number) {
   const campaign = await prisma.campaign.findUnique({
     where: { id: campaignId },
@@ -690,6 +725,7 @@ export async function startCampaign(campaignId: number) {
   const mtaServers = settings.sendVia === 'mta' ? await resolveMtaServers(settings) : []
   const proxies = await resolveProxies(settings)
   const mtaServersAudit = await resolveMtaServersAudit(settings)
+  const trackedLinks = await resolveTrackedLinks(campaignId, settings)
 
   const run = await prisma.campaignRun.create({
     data: {
@@ -720,6 +756,7 @@ export async function startCampaign(campaignId: number) {
     sentCount: 0,
     failedCount: 0,
     skippedCount: 0,
+    trackedLinks,
     runId: run.id
   }
 
@@ -759,6 +796,7 @@ export async function resumeCampaign(campaignId: number) {
     : await resolveSmtp(settings)
   const mtaServers = settings.sendVia === 'mta' ? await resolveMtaServers(settings) : []
   const proxies = await resolveProxies(settings)
+  const trackedLinks = await resolveTrackedLinks(campaignId, settings)
 
   const prevQuota = (campaign.credentialQuota as Record<string, number>) || {}
   const credentialQuota: Record<string, number> = {}
@@ -786,6 +824,7 @@ export async function resumeCampaign(campaignId: number) {
     sentCount: campaign.sentCount,
     failedCount: campaign.failedCount,
     skippedCount: campaign.skippedCount,
+    trackedLinks,
     runId: activeRun?.id
   }
 

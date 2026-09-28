@@ -59,6 +59,7 @@ export default defineEventHandler(async (event) => {
       url: trackingLink,
       slug: existingSlug,
       cloaking,
+      redirectWithQuery: true,
       comment: `vibemailer campaign #${campaign.id}: ${campaign.name}`,
       tags: ['vibemailer']
     })
@@ -87,6 +88,17 @@ export default defineEventHandler(async (event) => {
   }
 
   await prisma.campaign.update({ where: { id }, data: { settings: mergedSettings } })
+
+  // Register this in CampaignTrackedLink too (sentinel originalUrl, since
+  // there's only ever one offer link per campaign) so the Sink webhook
+  // receiver (server/routes/webhooks/sink-click.post.ts) can resolve a hit
+  // on this slug the same way it resolves any other tracked template link,
+  // without a separate lookup path for the offer link.
+  await prisma.campaignTrackedLink.upsert({
+    where: { campaignId_kind_originalUrl: { campaignId: campaign.id, kind: 'CLICK', originalUrl: 'offer_link' } },
+    create: { campaignId: campaign.id, kind: 'CLICK', originalUrl: 'offer_link', sinkSlug: result.slug, sinkDomain: linkDomain.domain },
+    update: { sinkSlug: result.slug, sinkDomain: linkDomain.domain }
+  })
 
   return { offerLinkUrl: result.shortLink }
 })

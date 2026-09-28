@@ -126,11 +126,43 @@ model Campaign {
 
   createdAt DateTime      @default(now())
   updatedAt DateTime      @updatedAt
-  logs      CampaignLog[]
-  runs      CampaignRun[]
-  sends     EmailSend[]
+  logs         CampaignLog[]
+  runs         CampaignRun[]
+  sends        EmailSend[]
+  trackedLinks CampaignTrackedLink[]
 
   @@map("campaigns")
+}
+
+// One Sink short link per unique URL per campaign (NOT per recipient — see
+// server/utils/trackedLinks.ts for why: at tens of thousands of recipients,
+// a per-recipient Sink link would mean hundreds of thousands of Sink API
+// calls and D1 rows per send). Recipient identity instead travels as a
+// `?t=<EmailSend.token>` query param appended to the short link at
+// send-time (cheap string substitution, no extra Sink API calls per
+// recipient) — see the Sink fork patch in access-log.ts/webhook.ts that
+// forwards that querystring into the `link.clicked` webhook payload, and
+// 1.redirect.ts which strips it back out before it reaches the real
+// destination URL.
+model CampaignTrackedLink {
+  id         Int      @id @default(autoincrement())
+  campaignId Int
+  campaign   Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  // OPEN: this URL came from an <img src> in the template — a hit is
+  // treated as an "open" signal, same semantics as the old pixel.
+  // CLICK: this URL came from an <a href> — a hit is a click.
+  kind        String // OPEN | CLICK
+  originalUrl String @db.Text
+
+  sinkSlug   String
+  sinkDomain String
+
+  createdAt DateTime @default(now())
+
+  @@unique([campaignId, kind, originalUrl])
+  @@index([sinkSlug])
+  @@map("campaign_tracked_links")
 }
 
 model Proxy {
@@ -466,6 +498,13 @@ model AppSetting {
   // "Link to Sink Shortener" flow on a Domain's page. Defaults to "sink",
   // matching the Sink project's own wrangler.jsonc `name`/package.json name.
   sinkWorkerScriptName String? @default("sink")
+
+  // Shared secret configured on the Sink deployment's NUXT_WEBHOOK_SECRET —
+  // used to verify the `webhook-signature` header on incoming
+  // `link.clicked` webhook deliveries at server/routes/webhooks/sink-click.
+  // post.ts (see also the Sink fork patch adding a `query` field to that
+  // payload).
+  sinkWebhookSecret String?
 
   // Your own PowerMTA license file contents (the `license` file PMTA reads
   // from /etc/pmta/license), pasted here once and reused for every MTA

@@ -10,6 +10,7 @@ export default defineEventHandler(async (event) => {
     maxbountyPassword?: string
     sinkApiToken?: string
     sinkWorkerScriptName?: string
+    sinkWebhookSecret?: string
     pmtaLicense?: string
   }>(event)
 
@@ -24,6 +25,7 @@ export default defineEventHandler(async (event) => {
     maxbountyPassword: (body.maxbountyPassword ?? '').trim(),
     sinkApiToken: (body.sinkApiToken ?? '').trim(),
     sinkWorkerScriptName: (body.sinkWorkerScriptName ?? '').trim() || 'sink',
+    sinkWebhookSecret: (body.sinkWebhookSecret ?? '').trim(),
     pmtaLicense: body.pmtaLicense ?? ''
   }
 

@@ -45,3 +45,12 @@ export async function getSinkWorkerScriptName(): Promise<string> {
   }
   return settings.sinkWorkerScriptName
 }
+
+/** Used to verify the `webhook-signature` header on incoming Sink
+ * `link.clicked` webhook deliveries — returns null (rather than throwing)
+ * when unset, since the webhook receiver needs to respond distinctly to
+ * "not configured" vs. "bad signature". */
+export async function getSinkWebhookSecret(): Promise<string | null> {
+  const settings = await prisma.appSetting.findUnique({ where: { id: 1 } })
+  return settings?.sinkWebhookSecret || null
+}

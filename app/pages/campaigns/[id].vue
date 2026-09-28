@@ -564,17 +564,50 @@ const previewLinks = computed(() => {
 const previewEmail = computed(() => form.testTo || 'test@example.com')
 // Sample value only — real sends fill this from ListRecipient.name.
 const previewName = 'Jane Doe'
-// Never persisted anywhere — hitting /t/o/[token] or /t/c/[token] with a
-// token that doesn't exist in the DB is a harmless no-op (both route
-// handlers just look up the token and silently do nothing if not found), so
-// this is safe to use purely to visualize what the real tracking rewrite
-// would look like, without recording any fake opens/clicks.
+// Never persisted anywhere — purely to visualize what the real tracking
+// rewrite would look like. Real sends look up each URL's actual Sink short
+// link (see server/utils/trackedLinks.ts); here we fabricate a stand-in
+// domain per URL instead of calling Sink, since the preview has no
+// campaignId to provision real tracked links against yet (an unsaved
+// campaign can still open this preview).
 const previewToken = crypto.randomUUID()
-const previewBaseUrl = computed(() => (runtimeConfig.public?.baseUrl || 'http://localhost:3000').replace(/\/$/, ''))
+function buildPreviewLinkMap(urls: Set<string>): Record<string, string> {
+  const map: Record<string, string> = {}
+  for (const url of urls) {
+    map[url] = `https://short.example/${btoa(url).replace(/[^a-zA-Z0-9]/g, '').slice(0, 8)}`
+  }
+  return map
+}
 const previewTrackedHtml = computed(() => {
   if (!form.html) return ''
   if (!form.trackOpens && !form.trackClicks) return form.html
-  return applyTracking(form.html, previewToken, previewBaseUrl.value, {
+  const clickUrls = new Set<string>()
+  const openUrls = new Set<string>()
+  try {
+    const doc = new DOMParser().parseFromString(form.html, 'text/html')
+    if (form.trackClicks) {
+      doc.querySelectorAll('a[href]').forEach((a) => {
+        const href = a.getAttribute('href')?.trim()
+        if (href && !/^(mailto:|tel:|#)/i.test(href) && !/{{\s*(email|unsubscribe_link|preferences_link|offer_link)\s*}}/i.test(href)) {
+          clickUrls.add(href)
+        }
+      })
+    }
+    if (form.trackOpens) {
+      doc.querySelectorAll('img[src]').forEach((img) => {
+        const src = img.getAttribute('src')?.trim()
+        if (src && !/{{\s*(email|unsubscribe_link|preferences_link|offer_link)\s*}}/i.test(src)) {
+          openUrls.add(src)
+        }
+      })
+    }
+  } catch {
+    // ignore — preview just won't show tracked links
+  }
+  return applyTracking(form.html, previewToken, {
+    clickLinks: buildPreviewLinkMap(clickUrls),
+    openLinks: buildPreviewLinkMap(openUrls)
+  }, {
     trackOpens: !!form.trackOpens,
     trackClicks: !!form.trackClicks
   })
@@ -1405,20 +1438,20 @@ watch(logsSelectedVmta, () => {
         <div class="flex flex-col gap-3 pt-2 border-t border-default">
           <UFormField
             label="Track opens"
-            description="Embeds an invisible tracking pixel in the HTML body. Only works for HTML emails, and many mail clients block remote images by default — expect an undercount, not an exact number."
+            description="Every <img> already in the HTML body is routed through your Sink link domain — an image request is treated as an open. No invisible pixel is injected (those get stripped by mail-client anti-tracking far more often than a normal content image), so a template with no images has no open signal at all."
           >
             <USwitch
               v-model="form.trackOpens"
-              :disabled="!editable || !form.html"
+              :disabled="!editable || !form.html || !form.linkDomainId"
             />
           </UFormField>
           <UFormField
             label="Track clicks"
-            description="Rewrites links in the HTML body to go through a tracking redirect. More reliable than open tracking, though automated corporate link-scanners can register as false-positive clicks."
+            description="Rewrites <a href> links in the HTML body to go through your Sink link domain, with a per-recipient identifier appended so each click is still attributable to who sent it."
           >
             <USwitch
               v-model="form.trackClicks"
-              :disabled="!editable || !form.html"
+              :disabled="!editable || !form.html || !form.linkDomainId"
             />
           </UFormField>
           <p
@@ -1426,6 +1459,13 @@ watch(logsSelectedVmta, () => {
             class="text-sm text-muted"
           >
             Add an HTML body above to enable tracking.
+          </p>
+          <p
+            v-else-if="!form.linkDomainId"
+            class="text-sm text-muted"
+          >
+            Select a link domain above (Sink section) to enable tracking — opens/clicks are now
+            recorded via your Sink deployment's webhook, not an internal pixel/redirect.
           </p>
         </div>
       </div>

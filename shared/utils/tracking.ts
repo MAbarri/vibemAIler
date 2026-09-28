@@ -7,71 +7,80 @@ export interface ApplyTrackingOptions {
 
 // Placeholder tokens ({{email}}, {{unsubscribe_link}}, etc. — see
 // applyPlaceholders() in shared/utils/placeholders.ts) are resolved AFTER
-// this function runs, so at this point an href containing one is still the
-// literal `{{...}}` text, not a real URL. If we let the rewriter below wrap
-// it anyway, that literal text gets percent-encoded into the tracking
-// redirect's `u=` query param — and the later substitution pass can never
-// find `{{...}}` again to resolve it, since it's no longer present verbatim
-// anywhere in the document. Any href containing one of these tokens (whole
-// or just part of it, e.g. `?email={{email}}`) is left completely untouched
-// here instead, so substitution can still resolve it correctly afterward.
-const PLACEHOLDER_HREF_RE = /{{\s*(email|unsubscribe_link|preferences_link|offer_link)\s*}}/i
+// this function runs, so at this point an href/src containing one is still
+// the literal `{{...}}` text, not a real URL. Left completely untouched here
+// so substitution can still resolve it correctly afterward.
+const PLACEHOLDER_RE = /{{\s*(email|unsubscribe_link|preferences_link|offer_link)\s*}}/i
+
+export interface TrackedLinkMaps {
+  // Sink short URL (no query string) for each original <a href>, keyed by
+  // the exact trimmed href text. A URL with no entry here is left untouched
+  // — either tracking is off, or provisioning that URL failed upstream.
+  clickLinks: Record<string, string>
+  // Same, for <img src>.
+  openLinks: Record<string, string>
+}
+
+function appendToken(shortLink: string, token: string): string {
+  const separator = shortLink.includes('?') ? '&' : '?'
+  return `${shortLink}${separator}t=${encodeURIComponent(token)}`
+}
 
 /**
- * Injects an open-tracking pixel and/or rewrites `<a href>` links to route
- * through the click-tracking redirect endpoint, for ONE recipient's copy of
- * an HTML email body. Must be called once per recipient with a fresh token —
+ * Rewrites `<a href>` / `<img src>` in ONE recipient's copy of an HTML email
+ * body to route through that URL's campaign-wide Sink short link (see
+ * server/utils/trackedLinks.ts), with this recipient's own EmailSend token
+ * appended as `?t=`. Must be called once per recipient with a fresh token —
  * never reuse the same rewritten HTML across multiple recipients (except
  * for preview rendering, where the token is never persisted/looked up).
  *
- * Only meaningful for HTML bodies — there is no way to invisibly track opens
- * in a plain-text email, and rewriting plain-text links would mean showing
- * the recipient a literal tracking-domain URL instead of the real one.
+ * Opens are detected from the images already present in the template (an
+ * `<img>` request is treated as an "open" signal) rather than an injected
+ * invisible 1x1 pixel — mail clients' anti-tracking heuristics reliably
+ * strip bare `display:none`/1x1 pixels, but not normal content images.
+ * A template with no images has no open signal at all; that's expected,
+ * not a bug — include at least one real image (e.g. a footer logo) in any
+ * template where open tracking matters.
  *
  * Pure/isomorphic (no server-only deps) so it can be shared between the
  * real sender (server/utils/campaignEngine.ts) and the client-side campaign
  * preview (app/pages/campaigns/[id].vue).
  */
-export function applyTracking(html: string, token: string, baseUrl: string, options: ApplyTrackingOptions): string {
-  let result = html
+export function applyTracking(html: string, token: string, links: TrackedLinkMaps, options: ApplyTrackingOptions): string {
+  if (!options.trackOpens && !options.trackClicks) return html
 
-  if (options.trackClicks) {
-    try {
-      const root = parse(result)
-      const links = root.querySelectorAll('a')
-      for (const a of links) {
+  try {
+    const root = parse(html)
+
+    if (options.trackClicks) {
+      for (const a of root.querySelectorAll('a')) {
         const href = a.getAttribute('href')
         if (!href) continue
         const trimmed = href.trim()
-        // Nothing meaningful to redirect through for these — leave as-is.
         if (/^(mailto:|tel:|#)/i.test(trimmed)) continue
-        if (PLACEHOLDER_HREF_RE.test(trimmed)) continue
-        const redirectUrl = `${baseUrl}/t/c/${token}?u=${encodeURIComponent(trimmed)}`
-        a.setAttribute('href', redirectUrl)
+        if (PLACEHOLDER_RE.test(trimmed)) continue
+        const shortLink = links.clickLinks[trimmed]
+        if (!shortLink) continue
+        a.setAttribute('href', appendToken(shortLink, token))
       }
-      result = root.toString()
-    } catch {
-      // If parsing fails for any reason, send the original body rather than
-      // failing (or garbling) the whole send.
     }
-  }
 
-  if (options.trackOpens) {
-    const pixel = `<img src="${baseUrl}/t/o/${token}" width="1" height="1" alt="" style="display:none;width:1px;height:1px;border:0;" />`
-    result = /<\/body>/i.test(result) ? result.replace(/<\/body>/i, `${pixel}</body>`) : `${result}${pixel}`
-  }
+    if (options.trackOpens) {
+      for (const img of root.querySelectorAll('img')) {
+        const src = img.getAttribute('src')
+        if (!src) continue
+        const trimmed = src.trim()
+        if (PLACEHOLDER_RE.test(trimmed)) continue
+        const shortLink = links.openLinks[trimmed]
+        if (!shortLink) continue
+        img.setAttribute('src', appendToken(shortLink, token))
+      }
+    }
 
-  return result
-}
-
-/** Only allow redirecting to well-formed http(s) URLs — the click-tracking
- * endpoint is public/unauthenticated, so this prevents it being abused as an
- * open redirector to arbitrary schemes (javascript:, data:, etc). */
-export function isSafeRedirectUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url)
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+    return root.toString()
   } catch {
-    return false
+    // If parsing fails for any reason, send the original body rather than
+    // failing (or garbling) the whole send.
+    return html
   }
 }

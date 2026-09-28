@@ -10,6 +10,7 @@ interface SettingsData {
   maxbountyPassword: string
   sinkApiToken: string
   sinkWorkerScriptName: string
+  sinkWebhookSecret: string
   pmtaLicense: string
 }
 
@@ -27,6 +28,7 @@ const form = reactive<SettingsData>({
   maxbountyPassword: '',
   sinkApiToken: '',
   sinkWorkerScriptName: 'sink',
+  sinkWebhookSecret: '',
   pmtaLicense: ''
 })
 
@@ -226,6 +228,18 @@ async function testSink() {
             v-model="form.sinkWorkerScriptName"
             class="w-full font-mono"
             placeholder="sink"
+          />
+        </UFormField>
+        <UFormField
+          label="Webhook secret"
+          hint="Must match the NUXT_WEBHOOK_SECRET (whsec_...) configured on your Sink deployment — used to verify link.clicked deliveries used for open/click tracking"
+          class="max-w-md"
+        >
+          <UInput
+            v-model="form.sinkWebhookSecret"
+            type="password"
+            class="w-full font-mono"
+            placeholder="whsec_..."
           />
         </UFormField>
         <UButton
