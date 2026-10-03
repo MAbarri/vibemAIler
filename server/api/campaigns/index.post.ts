@@ -24,6 +24,8 @@ const DEFAULT_SETTINGS = {
   recipientFilter: 'excludeUnsubscribed' as 'all' | 'excludeUnsubscribed' | 'openersOnly' | 'clickersOnly',
   offerId: null as number | null,
   linkDomainId: null as number | null,
+  senderDomainId: null as number | null,
+  rewriteSenderDomain: false,
   offerLinkSlug: '',
   offerLinkUrl: ''
 }

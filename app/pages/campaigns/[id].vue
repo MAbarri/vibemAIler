@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { applyPlaceholders } from '#shared/utils/placeholders'
+import { applySenderDomain } from '#shared/utils/senderDomain'
 import { applyTracking } from '#shared/utils/tracking'
 
 interface CampaignSettings {
@@ -28,6 +29,8 @@ interface CampaignSettings {
   recipientFilter?: 'all' | 'excludeUnsubscribed' | 'openersOnly' | 'clickersOnly'
   offerId?: number | null
   linkDomainId?: number | null
+  senderDomainId?: number | null
+  rewriteSenderDomain?: boolean
   offerLinkSlug?: string
   offerLinkUrl?: string
   offerLinkCloaking?: boolean
@@ -111,6 +114,7 @@ const { data: senderLists } = await useFetch<{
 const { data: proxies } = await useFetch<{ id: number, name: string, url: string }[]>('/api/proxies')
 const { data: offers } = await useFetch<{ id: number, name: string, status: string, campaignId: number }[]>('/api/offers')
 const { data: linkDomains } = await useFetch<{ id: number, domain: string, label: string | null }[]>('/api/link-domains')
+const { data: transferDomains } = await useFetch<{ id: number, name: string }[]>('/api/domains')
 const { data: mtaServers, refresh: refreshMtaServers } = await useFetch<{
   id: number
   name: string
@@ -125,6 +129,7 @@ const senderListOptions = computed(() => (senderLists.value || []).map(s => ({ l
 const proxyOptions = computed(() => (proxies.value || []).map(p => ({ label: `${p.name} (${p.url.replace(/:\/\/.*@/, '://***@')})`, value: p.id })))
 const offerOptions = computed(() => (offers.value || []).map(o => ({ label: `${o.name} (${o.status})`, value: o.id })))
 const linkDomainOptions = computed(() => (linkDomains.value || []).map(d => ({ label: d.label ? `${d.domain} — ${d.label}` : d.domain, value: d.id })))
+const senderDomainOptions = computed(() => (transferDomains.value || []).map(d => ({ label: d.name, value: d.id })))
 const installedMtaServers = computed(() => (mtaServers.value || []).filter(s => s.status === 'installed'))
 const mtaServerOptions = computed(() => installedMtaServers.value.map(s => ({ label: `${s.name} (${s.host})`, value: s.id })))
 // Preserve the operator's chosen order (matches rotation order in
@@ -144,6 +149,13 @@ const recipientFilterOptions = [
 ]
 
 const selectedSenderList = computed(() => (senderLists.value || []).find(s => s.id === form.senderListId))
+const selectedSenderDomain = computed(() => (transferDomains.value || []).find(d => d.id === form.senderDomainId))
+const matchingLinkDomain = computed(() => {
+  const name = selectedSenderDomain.value?.name
+  if (!name) return undefined
+  return (linkDomains.value || []).find(d => d.domain.toLowerCase() === name.toLowerCase())
+})
+const senderDomainLinkMismatch = computed(() => !!form.senderDomainId && selectedSenderDomain.value && !matchingLinkDomain.value)
 
 // Reka UI's Select (which USelectMenu wraps) reserves an empty string as the
 // internal "no selection / show placeholder" sentinel, so an item can't use
@@ -185,6 +197,8 @@ const form = reactive<CampaignSettings>({
   recipientFilter: 'excludeUnsubscribed',
   offerId: null,
   linkDomainId: null,
+  senderDomainId: null,
+  rewriteSenderDomain: false,
   offerLinkSlug: '',
   offerLinkUrl: '',
   offerLinkCloaking: true,
@@ -216,6 +230,8 @@ watch(() => campaign.value?.id, (newId, oldId) => {
   if (!Array.isArray(form.mtaServerIds) || form.mtaServerIds.length === 0) {
     form.mtaServerIds = form.mtaServerId ? [form.mtaServerId] : []
   }
+  form.senderDomainId = c.settings.senderDomainId ?? null
+  form.rewriteSenderDomain = !!c.settings.rewriteSenderDomain
 }, { immediate: true })
 
 const editable = computed(() => !['running', 'paused'].includes(campaign.value?.status || ''))
@@ -914,9 +930,22 @@ function parseHeadersClient(raw?: string): Record<string, string> {
   return headers
 }
 
+function onSenderDomainChange(v: number | null | undefined) {
+  form.senderDomainId = v ?? null
+  const match = matchingLinkDomain.value
+  if (match) form.linkDomainId = match.id
+}
+
+function setRewriteSenderDomain(v: boolean | 'indeterminate') {
+  form.rewriteSenderDomain = v === true
+}
+
 const previewRawSource = computed(() => {
   const encoding = form.encoding || 'quoted-printable'
-  const fromAddress = form.fromOverride?.trim() || 'sender@example.com'
+  const baseFrom = form.fromOverride?.trim() || 'sender@example.com'
+  const fromAddress = form.rewriteSenderDomain && selectedSenderDomain.value
+    ? applySenderDomain(baseFrom, selectedSenderDomain.value.name)
+    : baseFrom
   const fromDisplay = form.fromName?.trim() ? `"${form.fromName}" <${fromAddress}>` : fromAddress
 
   const headerLines: string[] = [
@@ -1376,15 +1405,64 @@ async function scanBouncesNow() {
       </div>
     </SectionCard>
 
+    <!-- Sender domain -->
+    <SectionCard title="2. Sender domain">
+      <div class="flex flex-col gap-4">
+        <p class="text-sm text-muted">
+          Pick a domain from Domains Transfer. When a link domain uses the same hostname,
+          the offer-link domain below is selected to match — you can still change it.
+        </p>
+        <UFormField
+          label="Domain"
+          class="max-w-md"
+        >
+          <USelectMenu
+            :model-value="form.senderDomainId ?? undefined"
+            :items="senderDomainOptions"
+            value-key="value"
+            :disabled="!editable"
+            class="w-full"
+            placeholder="Select a domain"
+            @update:model-value="onSenderDomainChange"
+          />
+          <p
+            v-if="senderDomainOptions.length === 0"
+            class="text-xs text-muted mt-1.5"
+          >
+            No domains yet. <NuxtLink
+              to="/domains"
+              class="text-primary hover:underline"
+            >Add one</NuxtLink> first.
+          </p>
+          <p
+            v-else-if="senderDomainLinkMismatch"
+            class="text-xs text-warning mt-1.5"
+          >
+            No link domain matches this hostname.
+          </p>
+        </UFormField>
+        <UCheckbox
+          :model-value="!!form.rewriteSenderDomain"
+          :disabled="!editable || !form.senderDomainId"
+          label="Change senders domain"
+          @update:model-value="setRewriteSenderDomain"
+        />
+        <p class="text-xs text-muted -mt-2">
+          Keeps each sender's local-part and replaces the domain, so email1@original.com
+          sends as email1@{{ selectedSenderDomain?.name || 'selected-domain.com' }}. SMTP login stays the original mailbox.
+        </p>
+      </div>
+    </SectionCard>
+
     <!-- Proxy -->
-    <SectionCard title="2. Proxy">
+    <SectionCard title="3. Proxy">
       <div class="flex flex-col gap-4">
         <p
           v-if="form.sendVia === 'mta'"
           class="text-sm text-muted"
         >
           Not applicable while sending via an MTA server (outbound mail already routes through
-          that server's own VPS IP) — see section 6.
+          that server's own VPS IP) — see section 7.
         </p>
         <UFormField
           label="Proxies"
@@ -1421,7 +1499,7 @@ async function scanBouncesNow() {
     </SectionCard>
 
     <!-- Offer link -->
-    <SectionCard title="3. Offer link (optional)">
+    <SectionCard title="4. Offer link (optional)">
       <div class="flex flex-col gap-4">
         <p class="text-sm text-muted">
           Pick a synced MaxBounty offer and one of your Sink-bound domains, then generate a
@@ -1506,7 +1584,7 @@ async function scanBouncesNow() {
     </SectionCard>
 
     <!-- Message -->
-    <SectionCard title="4. Message">
+    <SectionCard title="5. Message">
       <div class="flex flex-col gap-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <UFormField
@@ -1674,7 +1752,7 @@ async function scanBouncesNow() {
     </SectionCard>
 
     <!-- Test send -->
-    <SectionCard title="5. Test send">
+    <SectionCard title="6. Test send">
       <div class="flex flex-col gap-4">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <UFormField label="Send test using credential">
@@ -1802,7 +1880,7 @@ async function scanBouncesNow() {
     </SectionCard>
 
     <!-- Campaign controls -->
-    <SectionCard title="6. Campaign">
+    <SectionCard title="7. Campaign">
       <div class="flex flex-col gap-4">
         <div class="flex flex-col gap-3 pb-2 border-b border-default">
           <UFormField

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { applySenderDomain } from '#shared/utils/senderDomain'
 import { sendOne, parseHeaders, classifySendError } from './mailer'
 import { recordCredentialFailure, recordCredentialSuccess, isCoolingDown } from './credentialHealth'
 import { registerJob, getJobController, unregisterJob } from './activeJobs'
@@ -37,6 +38,8 @@ export interface CampaignSettings {
   recipientFilter?: RecipientFilter
   offerId?: number | null
   linkDomainId?: number | null
+  senderDomainId?: number | null
+  rewriteSenderDomain?: boolean
   offerLinkSlug?: string
   offerLinkUrl?: string
   // 'mta' relays through one or more installed MtaServers (PowerMTA) instead
@@ -164,6 +167,9 @@ interface EngineState {
    * ensureCampaignTrackedLinks), not per recipient. Empty maps when
    * tracking is off or there's no HTML body. */
   trackedLinks: CampaignTrackedLinkMaps
+  /** Resolved Domain.name when rewriteSenderDomain is on. Null means send
+   * each credential's original address. Looked up once per start/resume. */
+  senderDomain: string | null
   /** The CampaignRun row this run's progress should be checkpointed against.
    * Set by startCampaign() (new run) or resumeCampaign() (continues the
    * still-open run created by the last start()). Undefined only if no run
@@ -200,10 +206,21 @@ function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-function buildFrom(cred: EngineCredential, settings: CampaignSettings): string {
+function buildFrom(cred: EngineCredential, settings: CampaignSettings, senderDomain: string | null): string {
   const fromEmail = settings.fromOverride?.trim() || cred.email
+  const rewritten = senderDomain ? applySenderDomain(fromEmail, senderDomain) : fromEmail
   const fromName = settings.fromName?.trim() || cred.displayName
-  return fromName ? `"${fromName}" <${fromEmail}>` : fromEmail
+  return fromName ? `"${fromName}" <${rewritten}>` : rewritten
+}
+
+/** Domain name to rewrite From addresses onto, or null when the checkbox is
+ * off or no domain is selected. Throws when the checkbox is on and the
+ * chosen Domains Transfer row no longer exists. */
+export async function resolveSenderDomain(settings: CampaignSettings): Promise<string | null> {
+  if (!settings.rewriteSenderDomain || !settings.senderDomainId) return null
+  const domain = await prisma.domain.findUnique({ where: { id: settings.senderDomainId } })
+  if (!domain) throw new Error('Selected sender domain no longer exists')
+  return domain.name
 }
 
 async function resolveRecipients(settings: CampaignSettings): Promise<EngineRecipient[]> {
@@ -524,7 +541,7 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
 
   const groupPromises = [...groups.entries()].map(async ([credIndex, tos]) => {
     const cred = state.credentials[credIndex]!
-    const from = buildFrom(cred, settings)
+    const from = buildFrom(cred, settings, state.senderDomain)
     const headers = parseHeaders(settings.headersRaw)
 
     for (let i = 0; i < tos.length; i++) {
@@ -849,6 +866,7 @@ export async function startCampaign(campaignId: number) {
   const proxies = await resolveProxies(settings)
   const mtaServersAudit = await resolveMtaServersAudit(settings)
   const trackedLinks = await resolveTrackedLinks(campaignId, settings)
+  const senderDomain = await resolveSenderDomain(settings)
 
   const run = await prisma.campaignRun.create({
     data: {
@@ -880,6 +898,7 @@ export async function startCampaign(campaignId: number) {
     failedCount: 0,
     skippedCount: 0,
     trackedLinks,
+    senderDomain,
     runId: run.id
   }
 
@@ -920,6 +939,7 @@ export async function resumeCampaign(campaignId: number) {
   const mtaServers = settings.sendVia === 'mta' ? await resolveMtaServers(settings) : []
   const proxies = await resolveProxies(settings)
   const trackedLinks = await resolveTrackedLinks(campaignId, settings)
+  const senderDomain = await resolveSenderDomain(settings)
 
   const prevQuota = (campaign.credentialQuota as Record<string, number>) || {}
   const credentialQuota: Record<string, number> = {}
@@ -948,6 +968,7 @@ export async function resumeCampaign(campaignId: number) {
     failedCount: campaign.failedCount,
     skippedCount: campaign.skippedCount,
     trackedLinks,
+    senderDomain,
     runId: activeRun?.id
   }
 

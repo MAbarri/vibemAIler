@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { applySenderDomain } from '#shared/utils/senderDomain'
 import { sendOne, parseHeaders } from '../../../utils/mailer'
 import { applyTracking } from '../../../utils/tracking'
 import { ensureCampaignTrackedLinks } from '../../../utils/trackedLinks'
+import { resolveSenderDomain, type CampaignSettings } from '../../../utils/campaignEngine'
 
 // Must match server/utils/campaignEngine.ts's MTA_RELAY_PORT.
 const MTA_RELAY_PORT = 2525
@@ -77,7 +79,9 @@ export default defineEventHandler(async (event) => {
     smtp = { host: senderList.smtpHost, port: senderList.smtpPort, secure: senderList.smtpSecure, proxy: proxyUrl }
   }
 
-  const fromEmail = settings.fromOverride?.trim() || cred.email
+  const senderDomain = await resolveSenderDomain(settings as CampaignSettings)
+  const baseFrom = settings.fromOverride?.trim() || cred.email
+  const fromEmail = senderDomain ? applySenderDomain(baseFrom, senderDomain) : baseFrom
   const fromName = settings.fromName?.trim() || cred.displayName
   const from = fromName ? `"${fromName}" <${fromEmail}>` : fromEmail
 

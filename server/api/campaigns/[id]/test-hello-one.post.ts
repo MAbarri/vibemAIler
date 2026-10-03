@@ -1,6 +1,8 @@
+import { applySenderDomain } from '#shared/utils/senderDomain'
 import { sendOne, parseHeaders } from '../../../utils/mailer'
 import { generateHelloEmail } from '../../../utils/helloEmail'
 import { recordCredentialSuccess } from '../../../utils/credentialHealth'
+import { resolveSenderDomain, type CampaignSettings } from '../../../utils/campaignEngine'
 
 // Must match server/utils/campaignEngine.ts's MTA_RELAY_PORT.
 const MTA_RELAY_PORT = 2525
@@ -55,7 +57,9 @@ export default defineEventHandler(async (event) => {
   }
 
   const { subject, text } = generateHelloEmail()
-  const fromEmail = settings.fromOverride?.trim() || cred.email
+  const senderDomain = await resolveSenderDomain(settings as CampaignSettings)
+  const baseFrom = settings.fromOverride?.trim() || cred.email
+  const fromEmail = senderDomain ? applySenderDomain(baseFrom, senderDomain) : baseFrom
   const fromName = settings.fromName?.trim() || cred.displayName
   const from = fromName ? `"${fromName}" <${fromEmail}>` : fromEmail
   const headers = parseHeaders(settings.headersRaw)
