@@ -85,7 +85,7 @@ export default defineEventHandler(async (event) => {
 
     await sendOne({
       smtp,
-      credential: { email: cred.email, pass: cred.password },
+      credential: { email: senderDomain ? applySenderDomain(cred.email, senderDomain) : cred.email, pass: cred.password },
       from,
       to: body.to,
       subject,

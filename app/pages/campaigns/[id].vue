@@ -1449,7 +1449,7 @@ async function scanBouncesNow() {
         />
         <p class="text-xs text-muted -mt-2">
           Keeps each sender's local-part and replaces the domain, so email1@original.com
-          sends as email1@{{ selectedSenderDomain?.name || 'selected-domain.com' }}. SMTP login stays the original mailbox.
+          sends and signs in as email1@{{ selectedSenderDomain?.name || 'selected-domain.com' }}.
         </p>
       </div>
     </SectionCard>

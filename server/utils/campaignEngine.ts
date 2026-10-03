@@ -206,16 +206,19 @@ function sleep(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-function buildFrom(cred: EngineCredential, settings: CampaignSettings, senderDomain: string | null): string {
-  const fromEmail = settings.fromOverride?.trim() || cred.email
-  const rewritten = senderDomain ? applySenderDomain(fromEmail, senderDomain) : fromEmail
-  const fromName = settings.fromName?.trim() || cred.displayName
-  return fromName ? `"${fromName}" <${rewritten}>` : rewritten
+function rewriteMailbox(email: string, senderDomain: string | null): string {
+  return senderDomain ? applySenderDomain(email, senderDomain) : email
 }
 
-/** Domain name to rewrite From addresses onto, or null when the checkbox is
- * off or no domain is selected. Throws when the checkbox is on and the
- * chosen Domains Transfer row no longer exists. */
+function buildFrom(cred: EngineCredential, settings: CampaignSettings, senderDomain: string | null): string {
+  const fromEmail = rewriteMailbox(settings.fromOverride?.trim() || cred.email, senderDomain)
+  const fromName = settings.fromName?.trim() || cred.displayName
+  return fromName ? `"${fromName}" <${fromEmail}>` : fromEmail
+}
+
+/** Domain name to rewrite From addresses and the SMTP login onto, or null
+ * when the checkbox is off or no domain is selected. Throws when the
+ * checkbox is on and the chosen Domains Transfer row no longer exists. */
 export async function resolveSenderDomain(settings: CampaignSettings): Promise<string | null> {
   if (!settings.rewriteSenderDomain || !settings.senderDomainId) return null
   const domain = await prisma.domain.findUnique({ where: { id: settings.senderDomainId } })
@@ -571,7 +574,7 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
         const links = { ...baseLinks, offerUrl }
         const info = await sendOne({
           smtp,
-          credential: cred,
+          credential: { email: rewriteMailbox(cred.email, state.senderDomain), pass: cred.pass },
           from,
           to: to.email,
           name: to.name,
@@ -599,7 +602,7 @@ async function runOneBatch(campaignId: number, settings: CampaignSettings, state
           try {
             const monitorInfo = await sendOne({
               smtp,
-              credential: cred,
+              credential: { email: rewriteMailbox(cred.email, state.senderDomain), pass: cred.pass },
               from,
               to: settings.monitorEmail,
               subject: `[Monitor #${checkpointCount}] ${settings.subject || ''}`,
