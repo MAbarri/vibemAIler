@@ -133,10 +133,13 @@ export default defineEventHandler(async (event) => {
   try {
     const headers = parseHeaders(settings.headersRaw)
     if (mtaVmtaName) headers['X-Virtual-MTA'] = mtaVmtaName
+    headers.From = from
+    delete headers.from
+    delete headers.FROM
 
     const info = await sendOne({
       smtp,
-      credential: { email: senderDomain ? applySenderDomain(cred.email, senderDomain) : cred.email, pass: cred.password },
+      credential: { email: cred.email, pass: cred.password },
       from,
       to: body.to,
       name: body.name,

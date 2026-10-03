@@ -83,9 +83,13 @@ export default defineEventHandler(async (event) => {
       smtp = { host: senderList.smtpHost, port: senderList.smtpPort, secure: senderList.smtpSecure, proxy: proxyUrl }
     }
 
+    headers.From = from
+    delete headers.from
+    delete headers.FROM
+
     await sendOne({
       smtp,
-      credential: { email: senderDomain ? applySenderDomain(cred.email, senderDomain) : cred.email, pass: cred.password },
+      credential: { email: cred.email, pass: cred.password },
       from,
       to: body.to,
       subject,

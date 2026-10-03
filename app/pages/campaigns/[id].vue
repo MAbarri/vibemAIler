@@ -150,10 +150,30 @@ const recipientFilterOptions = [
 
 const selectedSenderList = computed(() => (senderLists.value || []).find(s => s.id === form.senderListId))
 const selectedSenderDomain = computed(() => (transferDomains.value || []).find(d => d.id === form.senderDomainId))
+
+function linkDomainMatchRank(linkHost: string, senderHost: string): number | null {
+  const host = linkHost.trim().toLowerCase().replace(/\.$/, '')
+  const base = senderHost.trim().toLowerCase().replace(/\.$/, '')
+  if (!host || !base) return null
+  if (host === base) return 0
+  if (host.endsWith(`.${base}`)) return host.split('.').length
+  return null
+}
+
 const matchingLinkDomain = computed(() => {
   const name = selectedSenderDomain.value?.name
   if (!name) return undefined
-  return (linkDomains.value || []).find(d => d.domain.toLowerCase() === name.toLowerCase())
+  let best: { id: number, domain: string, label: string | null } | undefined
+  let bestRank = Infinity
+  for (const d of linkDomains.value || []) {
+    const rank = linkDomainMatchRank(d.domain, name)
+    if (rank == null) continue
+    if (rank < bestRank || (rank === bestRank && (!best || d.id < best.id))) {
+      best = d
+      bestRank = rank
+    }
+  }
+  return best
 })
 const senderDomainLinkMismatch = computed(() => !!form.senderDomainId && selectedSenderDomain.value && !matchingLinkDomain.value)
 
@@ -286,14 +306,16 @@ async function duplicateCampaign() {
 }
 
 const saving = ref(false)
-async function saveSettings() {
+async function saveSettings(silent = false) {
   saving.value = true
   try {
-    await $fetch(`/api/campaigns/${id.value}`, { method: 'PATCH', body: { name: nameEdit.value, settings: form } })
-    toast.add({ title: 'Saved', color: 'success' })
+    await $fetch(`/api/campaigns/${id.value}`, { method: 'PATCH', body: { name: nameEdit.value, settings: { ...form } } })
+    if (!silent) toast.add({ title: 'Saved', color: 'success' })
     await refreshCampaign()
+    return true
   } catch (err: any) {
     toast.add({ title: 'Save failed', description: err?.data?.statusMessage, color: 'error' })
+    return false
   } finally {
     saving.value = false
   }
@@ -305,6 +327,10 @@ const acting = ref(false)
 async function callAction(action: 'start' | 'pause' | 'resume' | 'cancel') {
   acting.value = true
   try {
+    if (action === 'start') {
+      const saved = await saveSettings(true)
+      if (!saved) return
+    }
     await $fetch(`/api/campaigns/${id.value}/${action}`, { method: 'POST' })
     await refreshCampaign()
     await refreshRuns()
@@ -930,14 +956,12 @@ function parseHeadersClient(raw?: string): Record<string, string> {
   return headers
 }
 
-function onSenderDomainChange(v: number | null | undefined) {
-  form.senderDomainId = v ?? null
+function onSenderDomainChange(v: unknown) {
+  const raw = v && typeof v === 'object' && 'value' in v ? (v as { value: unknown }).value : v
+  const id = raw == null || raw === '' ? null : Number(raw)
+  form.senderDomainId = id != null && Number.isFinite(id) ? id : null
   const match = matchingLinkDomain.value
   if (match) form.linkDomainId = match.id
-}
-
-function setRewriteSenderDomain(v: boolean | 'indeterminate') {
-  form.rewriteSenderDomain = v === true
 }
 
 const previewRawSource = computed(() => {
@@ -1409,8 +1433,8 @@ async function scanBouncesNow() {
     <SectionCard title="2. Sender domain">
       <div class="flex flex-col gap-4">
         <p class="text-sm text-muted">
-          Pick a domain from Domains Transfer. When a link domain uses the same hostname,
-          the offer-link domain below is selected to match — you can still change it.
+          Pick a domain from Domains Transfer. When a link domain uses that hostname or a
+          subdomain of it, the offer-link domain below is selected to match — you can still change it.
         </p>
         <UFormField
           label="Domain"
@@ -1438,18 +1462,18 @@ async function scanBouncesNow() {
             v-else-if="senderDomainLinkMismatch"
             class="text-xs text-warning mt-1.5"
           >
-            No link domain matches this hostname.
+            No link domain uses this hostname or a subdomain of it.
           </p>
         </UFormField>
         <UCheckbox
-          :model-value="!!form.rewriteSenderDomain"
+          v-model="form.rewriteSenderDomain"
           :disabled="!editable || !form.senderDomainId"
           label="Change senders domain"
-          @update:model-value="setRewriteSenderDomain"
         />
         <p class="text-xs text-muted -mt-2">
-          Keeps each sender's local-part and replaces the domain, so email1@original.com
-          sends and signs in as email1@{{ selectedSenderDomain?.name || 'selected-domain.com' }}.
+          Keeps each sender's local-part and replaces the domain on the From address, so
+          email1@original.com sends as email1@{{ selectedSenderDomain?.name || 'selected-domain.com' }}.
+          SMTP login stays the original mailbox.
         </p>
       </div>
     </SectionCard>
