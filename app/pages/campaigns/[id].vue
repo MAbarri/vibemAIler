@@ -960,6 +960,10 @@ function onSenderDomainChange(v: unknown) {
   const raw = v && typeof v === 'object' && 'value' in v ? (v as { value: unknown }).value : v
   const id = raw == null || raw === '' ? null : Number(raw)
   form.senderDomainId = id != null && Number.isFinite(id) ? id : null
+  // Picking a domain only matters if the rewrite is actually enabled - default
+  // it on so the selection isn't silently a no-op. Clearing the domain turns
+  // the rewrite back off since there's nothing to rewrite onto.
+  form.rewriteSenderDomain = form.senderDomainId != null
   const match = matchingLinkDomain.value
   if (match) form.linkDomainId = match.id
 }
@@ -1474,6 +1478,13 @@ async function scanBouncesNow() {
           Keeps each sender's local-part and replaces the domain on the From address, so
           email1@original.com sends as email1@{{ selectedSenderDomain?.name || 'selected-domain.com' }}.
           SMTP login stays the original mailbox.
+        </p>
+        <p
+          v-if="form.senderDomainId && !form.rewriteSenderDomain"
+          class="text-xs text-warning -mt-2"
+        >
+          A domain is selected but "Change senders domain" is off, so emails will still send
+          from each sender's original domain. Check the box above to actually apply it.
         </p>
       </div>
     </SectionCard>
