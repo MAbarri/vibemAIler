@@ -32,6 +32,25 @@ RestartSec=2
 WantedBy=multi-user.target
 `
 
+/** systemd drop-in raising the pmta service's open-file-descriptor ceiling
+ * so the higher total-max-smtp-in in pmta_smtp_listener.conf is actually
+ * usable instead of just shifting the bottleneck to "too many open files".
+ * Kept well above total-max-smtp-in (1,536,000) for headroom (log files,
+ * spool, outbound connections, ...). Applied via `systemctl daemon-reload`
+ * after upload — see applySmtpListenerConfig/runInstall. */
+const PMTA_SYSTEMD_LIMITS_OVERRIDE = `[Service]
+LimitNOFILE=2000000
+`
+
+/** sysctl drop-in backing the same change: the kernel-wide ceiling on open
+ * file descriptors across all processes (fs.file-max) and the TCP listen
+ * backlog (net.core.somaxconn) both need to be comfortably above what
+ * total-max-smtp-in now allows, or bursts of inbound connections get
+ * dropped/reset at the kernel level before PMTA even sees them. */
+const PMTA_SYSCTL_OVERRIDE = `fs.file-max = 4000000
+net.core.somaxconn = 65535
+`
+
 type LogFn = (line: string) => Promise<void>
 
 /** Runs a remote command, logs its command line + output, and throws (with
@@ -575,6 +594,23 @@ async function runInstall(serverId: number, controller: InstallController) {
       await appendLog('No PMTA license configured in Settings — skipping (PMTA will run unlicensed).')
     }
 
+    // 6.5. Raise the OS-level ceilings backing total-max-smtp-in (set in
+    // pmta_smtp_listener.conf, uploaded above as part of step 4) — without
+    // these, a high total-max-smtp-in just shifts the bottleneck to "too
+    // many open files" or kernel-level connection drops. See
+    // applySmtpListenerConfig for the standalone equivalent used to retrofit
+    // already-installed servers.
+    checkCancelled()
+    await run(ssh, 'mkdir -p /etc/systemd/system/pmta.service.d', appendLog)
+    const overrideLocalPath = join(tmpDir, 'override.conf')
+    await writeFile(overrideLocalPath, PMTA_SYSTEMD_LIMITS_OVERRIDE, 'utf8')
+    await ssh.putFile(overrideLocalPath, '/etc/systemd/system/pmta.service.d/override.conf')
+    const sysctlLocalPath = join(tmpDir, '99-pmta.conf')
+    await writeFile(sysctlLocalPath, PMTA_SYSCTL_OVERRIDE, 'utf8')
+    await ssh.putFile(sysctlLocalPath, '/etc/sysctl.d/99-pmta.conf')
+    await run(ssh, 'systemctl daemon-reload', appendLog)
+    await run(ssh, 'sysctl --system', appendLog)
+
     // 7. Start the services.
     checkCancelled()
     await run(ssh, 'systemctl enable pmta pmtahttp', appendLog)
@@ -663,6 +699,69 @@ export async function addTrustedRelayIp(serverId: number, ip: string) {
       data: {
         trustedRelayIps,
         installLog: `${server.installLog}\nAdded trusted relay IP ${ip} and restarted pmta.`
+      }
+    })
+  } finally {
+    ssh.dispose()
+    if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+/**
+ * Lightweight counterpart to the full install, same shape as
+ * addTrustedRelayIp above: re-renders + re-uploads just
+ * pmta_smtp_listener.conf (total-max-smtp-in / smtp-await-slot) plus the
+ * matching systemd LimitNOFILE override and sysctl fs.file-max/
+ * net.core.somaxconn bump, then reloads/restarts everything so the new
+ * inbound-connection-slot ceiling actually takes effect — no rpm/dependency
+ * work, a few seconds of listener downtime. Used by the "Raise inbound
+ * connection limit" fix-flow when a campaign is hitting PMTA's
+ * "421 ... out of connection slots" error. Also folded into runInstall()
+ * so fresh installs get this from day one.
+ */
+export async function applySmtpListenerConfig(serverId: number) {
+  if (isInstalling(serverId)) throw new Error('An install is already in progress for this server')
+
+  const server = await prisma.mtaServer.findUnique({ where: { id: serverId } })
+  if (!server) throw new Error('Server not found')
+  if (server.status !== 'installed') throw new Error('Server must be installed before the SMTP listener config can be applied')
+
+  const ssh = new NodeSSH()
+  let tmpDir: string | undefined
+  try {
+    const password = decryptSecret(server.sshPassword)
+    await ssh.connect({ host: server.host, port: server.sshPort, username: server.sshUser, password, readyTimeout: 20000 })
+
+    tmpDir = await mkdtemp(join(tmpdir(), 'pmta-smtp-listener-'))
+
+    const listenerLocalPath = join(tmpDir, 'pmta_smtp_listener.conf')
+    await writeFile(listenerLocalPath, await readFile(join(ASSETS_DIR, 'configs', 'parameters', 'pmta_smtp_listener.conf'), 'utf8'), 'utf8')
+    await ssh.putFile(listenerLocalPath, '/etc/pmta/parameters/pmta_smtp_listener.conf')
+
+    const noop: LogFn = async () => {}
+    await run(ssh, 'mkdir -p /etc/systemd/system/pmta.service.d', noop)
+    const overrideLocalPath = join(tmpDir, 'override.conf')
+    await writeFile(overrideLocalPath, PMTA_SYSTEMD_LIMITS_OVERRIDE, 'utf8')
+    await ssh.putFile(overrideLocalPath, '/etc/systemd/system/pmta.service.d/override.conf')
+
+    const sysctlLocalPath = join(tmpDir, '99-pmta.conf')
+    await writeFile(sysctlLocalPath, PMTA_SYSCTL_OVERRIDE, 'utf8')
+    await ssh.putFile(sysctlLocalPath, '/etc/sysctl.d/99-pmta.conf')
+
+    await run(ssh, 'systemctl daemon-reload', noop)
+    await run(ssh, 'sysctl --system', noop)
+
+    const restart = await ssh.execCommand('systemctl restart pmta')
+    if (restart.code !== 0) {
+      const debug = await ssh.execCommand('timeout 3 /usr/sbin/pmtad --debug 2>&1')
+      const reason = debug.stdout.trim() || debug.stderr.trim()
+      throw new Error(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}${reason ? `\n${reason}` : ''}`)
+    }
+
+    await prisma.mtaServer.update({
+      where: { id: serverId },
+      data: {
+        installLog: `${server.installLog}\nApplied raised SMTP inbound connection limits (total-max-smtp-in 1536000, LimitNOFILE 2000000) and restarted pmta.`
       }
     })
   } finally {

@@ -247,6 +247,26 @@ async function clearQueue() {
   }
 }
 
+// Raises PMTA's inbound SMTP connection-slot ceiling (total-max-smtp-in),
+// plus the matching systemd LimitNOFILE and sysctl fs.file-max/
+// net.core.somaxconn bumps — fixes "421 ... out of connection slots"
+// errors under heavy campaign concurrency. See
+// server/utils/mtaServerInstall.ts's applySmtpListenerConfig.
+const applyingSmtpListener = ref(false)
+async function applySmtpListener() {
+  applyingSmtpListener.value = true
+  try {
+    await $fetch(`/api/mta-servers/${id.value}/smtp-listener`, { method: 'POST' })
+    toast.add({ title: 'Inbound connection limits raised and pmta restarted', color: 'success' })
+    await refresh()
+    reloadMonitorIframe()
+  } catch (err: any) {
+    toast.add({ title: 'Failed to apply SMTP listener config', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    applyingSmtpListener.value = false
+  }
+}
+
 watch(() => server.value?.status, (status) => {
   if (status === 'installed') startMonitorAutoReload()
   else stopMonitorAutoReload()
@@ -921,6 +941,16 @@ async function checkPtr(vmta: MtaVmtaData) {
               @click="clearQueue"
             >
               Clear Queue
+            </UButton>
+            <UButton
+              icon="i-lucide-gauge"
+              variant="soft"
+              color="info"
+              size="xs"
+              :loading="applyingSmtpListener"
+              @click="applySmtpListener"
+            >
+              Raise inbound connection limit
             </UButton>
             <a
               :href="pmtaBaseUrl"
