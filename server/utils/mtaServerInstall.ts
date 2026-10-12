@@ -35,21 +35,73 @@ WantedBy=multi-user.target
 /** systemd drop-in raising the pmta service's open-file-descriptor ceiling
  * so the higher total-max-smtp-in in pmta_smtp_listener.conf is actually
  * usable instead of just shifting the bottleneck to "too many open files".
- * Kept well above total-max-smtp-in (1,536,000) for headroom (log files,
- * spool, outbound connections, ...). Applied via `systemctl daemon-reload`
- * after upload — see applySmtpListenerConfig/runInstall. */
-const PMTA_SYSTEMD_LIMITS_OVERRIDE = `[Service]
-LimitNOFILE=2000000
-`
+ * The actual LimitNOFILE value is computed at apply-time (see
+ * computeSafeNoFileLimit) — it must never exceed the kernel's fs.nr_open
+ * ceiling, or systemd refuses to start the unit at all (this took down a
+ * live server once already: LimitNOFILE=2000000 exceeded the default
+ * fs.nr_open of 1,048,576, so `systemctl restart pmta` stopped the running
+ * process and then failed to start the new one). */
+function buildSystemdLimitsOverride(noFile: number): string {
+  return `[Service]\nLimitNOFILE=${noFile}\n`
+}
 
-/** sysctl drop-in backing the same change: the kernel-wide ceiling on open
- * file descriptors across all processes (fs.file-max) and the TCP listen
- * backlog (net.core.somaxconn) both need to be comfortably above what
- * total-max-smtp-in now allows, or bursts of inbound connections get
- * dropped/reset at the kernel level before PMTA even sees them. */
-const PMTA_SYSCTL_OVERRIDE = `fs.file-max = 4000000
+/** Target LimitNOFILE ceiling — comfortably above total-max-smtp-in
+ * (1,536,000) for headroom (log files, spool, outbound connections, ...).
+ * Only actually used if the kernel's fs.nr_open allows it (see
+ * computeSafeNoFileLimit) — otherwise it's clamped down automatically
+ * instead of producing a value systemd will refuse to start with. */
+const DESIRED_LIMIT_NOFILE = 2000000
+/** Kept below the raised fs.nr_open as a safety margin. */
+const NOFILE_SAFETY_MARGIN = 4096
+/** If the kernel's fs.nr_open is so low that even this floor can't be
+ * cleared with the safety margin applied, something is unusual enough
+ * about the host that we refuse to proceed rather than silently apply a
+ * tiny/pointless limit. */
+const NOFILE_MIN_FLOOR = 65536
+
+/** sysctl drop-in backing the same change:
+ *  - fs.nr_open: the kernel's actual per-process open-file-descriptor
+ *    ceiling — this is what systemd's LimitNOFILE is checked against, and
+ *    is NOT the same thing as fs.file-max (which only bounds the combined
+ *    total across every process on the box and does nothing to raise the
+ *    per-process ceiling). Raised first so a generous LimitNOFILE is
+ *    actually accepted.
+ *  - fs.file-max: the system-wide ceiling on open files across all
+ *    processes combined.
+ *  - net.core.somaxconn: the TCP listen backlog, so bursts of inbound
+ *    connections don't get dropped/reset at the kernel level before PMTA
+ *    even sees them. */
+const PMTA_SYSCTL_OVERRIDE = `fs.nr_open = 4194304
+fs.file-max = 4000000
 net.core.somaxconn = 65535
 `
+
+/** Uploads the sysctl drop-in, applies it, then reads back the *actual*
+ * resulting fs.nr_open (sysctl may be capped by the running kernel/container
+ * below what we asked for) and returns a LimitNOFILE value that is
+ * guaranteed to be safely under it — never blindly returns
+ * DESIRED_LIMIT_NOFILE. Throws instead of returning a value if the host's
+ * fs.nr_open turns out too low to clear NOFILE_MIN_FLOOR, so callers never
+ * accidentally push a LimitNOFILE that would fail to start the service. */
+async function computeSafeNoFileLimit(ssh: NodeSSH, tmpDir: string, log: LogFn): Promise<number> {
+  const sysctlLocalPath = join(tmpDir, '99-pmta.conf')
+  await writeFile(sysctlLocalPath, PMTA_SYSCTL_OVERRIDE, 'utf8')
+  await ssh.putFile(sysctlLocalPath, '/etc/sysctl.d/99-pmta.conf')
+  await run(ssh, 'sysctl --system', log)
+
+  const nrOpenResult = await ssh.execCommand('cat /proc/sys/fs/nr_open')
+  const nrOpen = Number.parseInt(nrOpenResult.stdout.trim(), 10)
+  if (!Number.isFinite(nrOpen) || nrOpen <= 0) {
+    throw new Error(`Could not read fs.nr_open after applying sysctl (got "${nrOpenResult.stdout.trim() || nrOpenResult.stderr.trim()}")`)
+  }
+
+  const safe = Math.min(DESIRED_LIMIT_NOFILE, nrOpen - NOFILE_SAFETY_MARGIN)
+  if (safe < NOFILE_MIN_FLOOR) {
+    throw new Error(`Kernel fs.nr_open is only ${nrOpen} after applying sysctl — too low to safely raise the connection limit (need at least ${NOFILE_MIN_FLOOR + NOFILE_SAFETY_MARGIN})`)
+  }
+  await log(`fs.nr_open is ${nrOpen} — using LimitNOFILE=${safe}.`)
+  return safe
+}
 
 type LogFn = (line: string) => Promise<void>
 
@@ -597,19 +649,19 @@ async function runInstall(serverId: number, controller: InstallController) {
     // 6.5. Raise the OS-level ceilings backing total-max-smtp-in (set in
     // pmta_smtp_listener.conf, uploaded above as part of step 4) — without
     // these, a high total-max-smtp-in just shifts the bottleneck to "too
-    // many open files" or kernel-level connection drops. See
-    // applySmtpListenerConfig for the standalone equivalent used to retrofit
-    // already-installed servers.
+    // many open files" or kernel-level connection drops. sysctl (which
+    // raises fs.nr_open, the actual ceiling systemd's LimitNOFILE is
+    // checked against) is applied BEFORE computing/writing the systemd
+    // override, so the LimitNOFILE we pick is always one the kernel will
+    // actually accept. See applySmtpListenerConfig for the standalone
+    // equivalent used to retrofit already-installed servers.
     checkCancelled()
+    const noFileLimit = await computeSafeNoFileLimit(ssh, tmpDir, appendLog)
     await run(ssh, 'mkdir -p /etc/systemd/system/pmta.service.d', appendLog)
     const overrideLocalPath = join(tmpDir, 'override.conf')
-    await writeFile(overrideLocalPath, PMTA_SYSTEMD_LIMITS_OVERRIDE, 'utf8')
+    await writeFile(overrideLocalPath, buildSystemdLimitsOverride(noFileLimit), 'utf8')
     await ssh.putFile(overrideLocalPath, '/etc/systemd/system/pmta.service.d/override.conf')
-    const sysctlLocalPath = join(tmpDir, '99-pmta.conf')
-    await writeFile(sysctlLocalPath, PMTA_SYSCTL_OVERRIDE, 'utf8')
-    await ssh.putFile(sysctlLocalPath, '/etc/sysctl.d/99-pmta.conf')
     await run(ssh, 'systemctl daemon-reload', appendLog)
-    await run(ssh, 'sysctl --system', appendLog)
 
     // 7. Start the services.
     checkCancelled()
@@ -710,14 +762,22 @@ export async function addTrustedRelayIp(serverId: number, ip: string) {
 /**
  * Lightweight counterpart to the full install, same shape as
  * addTrustedRelayIp above: re-renders + re-uploads just
- * pmta_smtp_listener.conf (total-max-smtp-in / smtp-await-slot) plus the
- * matching systemd LimitNOFILE override and sysctl fs.file-max/
- * net.core.somaxconn bump, then reloads/restarts everything so the new
+ * pmta_smtp_listener.conf (total-max-smtp-in / smtp-await-slot) plus a
+ * safely-computed systemd LimitNOFILE override and sysctl fs.nr_open/
+ * fs.file-max/net.core.somaxconn bump, then restarts pmta so the new
  * inbound-connection-slot ceiling actually takes effect — no rpm/dependency
  * work, a few seconds of listener downtime. Used by the "Raise inbound
  * connection limit" fix-flow when a campaign is hitting PMTA's
  * "421 ... out of connection slots" error. Also folded into runInstall()
  * so fresh installs get this from day one.
+ *
+ * Backs up the previous override.conf (or notes that none existed) before
+ * writing the new one, and if the subsequent restart fails or doesn't come
+ * up active, automatically restores the previous override + restarts again
+ * so a bad push can never leave a previously-working server down — this
+ * function used to just throw and leave pmta stopped (LimitNOFILE=2000000
+ * exceeded the default fs.nr_open of 1,048,576, so the restart's start half
+ * failed and nothing came back up).
  */
 export async function applySmtpListenerConfig(serverId: number) {
   if (isInstalling(serverId)) throw new Error('An install is already in progress for this server')
@@ -733,35 +793,72 @@ export async function applySmtpListenerConfig(serverId: number) {
     await ssh.connect({ host: server.host, port: server.sshPort, username: server.sshUser, password, readyTimeout: 20000 })
 
     tmpDir = await mkdtemp(join(tmpdir(), 'pmta-smtp-listener-'))
+    const noop: LogFn = async () => {}
+
+    // Back up whatever's currently in place (listener conf + systemd
+    // override) so we can restore it exactly if the restart below fails.
+    const prevListener = await ssh.execCommand('cat /etc/pmta/parameters/pmta_smtp_listener.conf 2>/dev/null')
+    const prevOverrideResult = await ssh.execCommand('cat /etc/systemd/system/pmta.service.d/override.conf 2>/dev/null')
+    const prevOverrideExisted = prevOverrideResult.code === 0
+    const prevOverride = prevOverrideResult.stdout
+
+    const rollback = async (reason: string): Promise<never> => {
+      await ssh.execCommand(
+        `cat <<'PMTA_LISTENER_EOF' > /etc/pmta/parameters/pmta_smtp_listener.conf\n${prevListener.stdout}\nPMTA_LISTENER_EOF`
+      )
+      if (prevOverrideExisted) {
+        await ssh.execCommand(`cat <<'PMTA_OVERRIDE_EOF' > /etc/systemd/system/pmta.service.d/override.conf\n${prevOverride}\nPMTA_OVERRIDE_EOF`)
+      } else {
+        await ssh.execCommand('rm -f /etc/systemd/system/pmta.service.d/override.conf')
+      }
+      await ssh.execCommand('systemctl daemon-reload')
+      const recovered = await ssh.execCommand('systemctl restart pmta')
+      const recoveredOk = recovered.code === 0 && (await ssh.execCommand('systemctl is-active pmta')).stdout.trim() === 'active'
+      await prisma.mtaServer.update({
+        where: { id: serverId },
+        data: {
+          installLog: `${server.installLog}\nFailed to apply raised SMTP inbound connection limits: ${reason}. ${recoveredOk ? 'Automatically rolled back and pmta is active again.' : 'Attempted automatic rollback but pmta may still be down — check it manually.'}`
+        }
+      })
+      throw new Error(`${reason}${recoveredOk ? ' (automatically rolled back — pmta is running again with the previous config)' : ' (rollback attempted but pmta may still be down — check it manually via SSH)'}`)
+    }
+
+    // sysctl (raising fs.nr_open) is applied BEFORE computing/writing the
+    // systemd override, so whatever LimitNOFILE we pick is guaranteed to be
+    // one the kernel will actually accept.
+    let noFileLimit: number
+    try {
+      noFileLimit = await computeSafeNoFileLimit(ssh, tmpDir, noop)
+    } catch (err: any) {
+      return await rollback(`could not safely compute a LimitNOFILE value: ${err?.message || String(err)}`)
+    }
 
     const listenerLocalPath = join(tmpDir, 'pmta_smtp_listener.conf')
     await writeFile(listenerLocalPath, await readFile(join(ASSETS_DIR, 'configs', 'parameters', 'pmta_smtp_listener.conf'), 'utf8'), 'utf8')
     await ssh.putFile(listenerLocalPath, '/etc/pmta/parameters/pmta_smtp_listener.conf')
 
-    const noop: LogFn = async () => {}
     await run(ssh, 'mkdir -p /etc/systemd/system/pmta.service.d', noop)
     const overrideLocalPath = join(tmpDir, 'override.conf')
-    await writeFile(overrideLocalPath, PMTA_SYSTEMD_LIMITS_OVERRIDE, 'utf8')
+    await writeFile(overrideLocalPath, buildSystemdLimitsOverride(noFileLimit), 'utf8')
     await ssh.putFile(overrideLocalPath, '/etc/systemd/system/pmta.service.d/override.conf')
 
-    const sysctlLocalPath = join(tmpDir, '99-pmta.conf')
-    await writeFile(sysctlLocalPath, PMTA_SYSCTL_OVERRIDE, 'utf8')
-    await ssh.putFile(sysctlLocalPath, '/etc/sysctl.d/99-pmta.conf')
-
     await run(ssh, 'systemctl daemon-reload', noop)
-    await run(ssh, 'sysctl --system', noop)
 
     const restart = await ssh.execCommand('systemctl restart pmta')
     if (restart.code !== 0) {
       const debug = await ssh.execCommand('timeout 3 /usr/sbin/pmtad --debug 2>&1')
       const reason = debug.stdout.trim() || debug.stderr.trim()
-      throw new Error(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}${reason ? `\n${reason}` : ''}`)
+      return await rollback(`pmta restart failed (exit ${restart.code}): ${restart.stderr.trim() || restart.stdout.trim()}${reason ? ` — ${reason}` : ''}`)
+    }
+    const status = await ssh.execCommand('systemctl is-active pmta')
+    if (status.stdout.trim() !== 'active') {
+      return await rollback(`pmta did not become active after restart (status: ${status.stdout.trim() || status.stderr.trim()})`)
     }
 
     await prisma.mtaServer.update({
       where: { id: serverId },
       data: {
-        installLog: `${server.installLog}\nApplied raised SMTP inbound connection limits (total-max-smtp-in 1536000, LimitNOFILE 2000000) and restarted pmta.`
+        installLog: `${server.installLog}\nApplied raised SMTP inbound connection limits (total-max-smtp-in 1536000, LimitNOFILE ${noFileLimit}) and restarted pmta.`
       }
     })
   } finally {
