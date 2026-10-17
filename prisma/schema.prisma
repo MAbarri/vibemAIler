@@ -264,6 +264,16 @@ model CampaignRun {
   openedCount  Int     @default(0)
   clickedCount Int     @default(0)
 
+  // Manual "Sync openers/clickers" (see server/utils/trackingSync.ts) —
+  // re-derives this run's open/click data straight from Sink's own access
+  // log (Cloudflare Analytics Engine), to recover hits the Sink webhook
+  // failed to deliver (it's fire-and-forget with no retries — see
+  // server/routes/webhooks/sink-click.post.ts). idle | running | done | error.
+  trackingSyncStatus    String    @default("idle")
+  trackingSyncLog       String    @default("") @db.Text
+  trackingSyncStartedAt DateTime?
+  trackingSyncEndedAt   DateTime?
+
   startedAt DateTime  @default(now())
   endedAt   DateTime?
 

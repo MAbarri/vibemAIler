@@ -86,6 +86,10 @@ interface CampaignRun {
   errorMessage: string | null
   startedAt: string
   endedAt: string | null
+  trackingSyncStatus: string
+  trackingSyncLog: string
+  trackingSyncStartedAt: string | null
+  trackingSyncEndedAt: string | null
 }
 
 const route = useRoute()
@@ -392,8 +396,15 @@ watch(() => campaign.value?.status, (status) => {
 
 onMounted(async () => {
   await pollLogs()
+  for (const run of runs.value?.runs || []) {
+    if (run.trackingSyncStatus === 'running') syncingRunIds.value.add(run.id)
+  }
+  if (syncingRunIds.value.size > 0) ensureTrackingSyncPolling()
 })
-onUnmounted(() => stopPolling())
+onUnmounted(() => {
+  stopPolling()
+  stopTrackingSyncPolling()
+})
 
 function logIcon(level: string) {
   switch (level) {
@@ -448,6 +459,69 @@ function formatDuration(startedAt: string, endedAt: string | null) {
     .map((v, i) => (i === 0 && v === 0 ? null : String(v).padStart(2, '0')))
     .filter(v => v !== null)
     .join(':') || '0s'
+}
+
+// ---------- Sync openers/clickers (per run) ----------
+// Pulls missed opens/clicks straight from Sink's own access log (see
+// server/utils/trackingSync.ts) — a background job per run, polled here
+// until it settles since it can take a while on a run with heavy
+// engagement.
+
+const trackingSyncColor: Record<string, string> = {
+  idle: 'neutral',
+  running: 'info',
+  done: 'success',
+  error: 'error'
+}
+
+function trackingSyncLabel(run: CampaignRun) {
+  switch (run.trackingSyncStatus) {
+    case 'running': return 'Syncing…'
+    case 'done': return 'Sync'
+    case 'error': return 'Retry sync'
+    default: return 'Sync'
+  }
+}
+
+const syncingRunIds = ref(new Set<number>())
+let trackingSyncPollTimer: ReturnType<typeof setInterval> | undefined
+
+function stopTrackingSyncPolling() {
+  if (trackingSyncPollTimer) {
+    clearInterval(trackingSyncPollTimer)
+    trackingSyncPollTimer = undefined
+  }
+}
+
+function ensureTrackingSyncPolling() {
+  if (trackingSyncPollTimer) return
+  trackingSyncPollTimer = setInterval(async () => {
+    await refreshRuns()
+    for (const runId of [...syncingRunIds.value]) {
+      const run = runs.value?.runs.find(r => r.id === runId)
+      if (!run || run.trackingSyncStatus !== 'running') syncingRunIds.value.delete(runId)
+    }
+    if (syncingRunIds.value.size === 0) stopTrackingSyncPolling()
+  }, 1500)
+}
+
+async function syncRunTracking(run: CampaignRun) {
+  try {
+    await $fetch(`/api/campaigns/${id.value}/runs/${run.id}/sync-tracking`, { method: 'POST' })
+    syncingRunIds.value.add(run.id)
+    ensureTrackingSyncPolling()
+    await refreshRuns()
+  } catch (err: any) {
+    toast.add({ title: 'Sync failed to start', description: err?.data?.statusMessage, color: 'error' })
+  }
+}
+
+const trackingSyncLogOpen = ref(false)
+const trackingSyncLogRunId = ref<number | null>(null)
+const trackingSyncLogRun = computed(() => runs.value?.runs.find(r => r.id === trackingSyncLogRunId.value) || null)
+function viewTrackingSyncLog(run: CampaignRun) {
+  trackingSyncLogRunId.value = run.id
+  trackingSyncLogOpen.value = true
 }
 
 // ---------- Test send ----------
@@ -2329,6 +2403,9 @@ async function scanBouncesNow() {
               <th class="py-2 font-medium text-right">
                 🔗 Clicked
               </th>
+              <th class="py-2 pl-4 font-medium text-right">
+                Tracking sync
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -2379,6 +2456,29 @@ async function scanBouncesNow() {
               <td class="py-2 text-right">
                 {{ r.clickedCount }}
               </td>
+              <td class="py-2 pl-4 text-right">
+                <div class="flex items-center justify-end gap-1">
+                  <UButton
+                    size="xs"
+                    variant="ghost"
+                    :color="(trackingSyncColor[r.trackingSyncStatus] as any) || 'neutral'"
+                    :icon="r.trackingSyncStatus === 'error' ? 'i-lucide-triangle-alert' : 'i-lucide-refresh-cw'"
+                    :loading="r.trackingSyncStatus === 'running'"
+                    :disabled="r.trackingSyncStatus === 'running'"
+                    @click="syncRunTracking(r)"
+                  >
+                    {{ trackingSyncLabel(r) }}
+                  </UButton>
+                  <UButton
+                    v-if="r.trackingSyncLog"
+                    size="xs"
+                    variant="ghost"
+                    color="neutral"
+                    icon="i-lucide-file-text"
+                    @click="viewTrackingSyncLog(r)"
+                  />
+                </div>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -2390,6 +2490,20 @@ async function scanBouncesNow() {
         No runs yet — start the campaign to begin the first one.
       </p>
     </SectionCard>
+
+    <!-- Tracking sync log modal -->
+    <UModal
+      v-model:open="trackingSyncLogOpen"
+      title="Sync openers/clickers log"
+      :description="trackingSyncLogRun ? `Run started ${formatDateTime(trackingSyncLogRun.startedAt)}` : ''"
+      :ui="{ content: 'max-w-2xl' }"
+    >
+      <template #body>
+        <pre
+          class="text-xs font-mono bg-elevated/50 rounded-md p-3 max-h-96 overflow-auto whitespace-pre-wrap"
+        >{{ trackingSyncLogRun?.trackingSyncLog || 'No sync has been run yet.' }}</pre>
+      </template>
+    </UModal>
 
     <!-- Monitor -->
     <SectionCard title="Inbox monitor">

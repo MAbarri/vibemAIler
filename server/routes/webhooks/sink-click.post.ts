@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { getSinkWebhookSecret } from '../../utils/appSettings'
+import { extractTrackingToken } from '../../utils/trackingSync'
 
 // Public, unauthenticated by construction: this lives under server/routes/
 // (not server/api/), so the /api/* auth middleware doesn't apply — Sink
@@ -60,7 +61,7 @@ export default defineEventHandler(async (event) => {
     const query = payload.data?.click?.query
     if (!slug || !query) return { ok: true }
 
-    const token = new URLSearchParams(query).get('t')
+    const token = extractTrackingToken(query)
     if (!token) return { ok: true }
 
     const trackedLink = await prisma.campaignTrackedLink.findFirst({ where: { sinkSlug: slug } })

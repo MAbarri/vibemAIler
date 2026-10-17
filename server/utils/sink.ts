@@ -86,3 +86,31 @@ export interface SinkVerifyResult {
 export async function verifySinkToken(domain: string, token: string): Promise<SinkVerifyResult> {
   return sinkRequest<SinkVerifyResult>(domain, token, '/api/verify')
 }
+
+export interface SinkLogEvent {
+  slug: string
+  // Raw querystring the hit arrived with (blob17 in the underlying
+  // Analytics Engine row — see the Sink fork's server/utils/access-log.ts).
+  // This is where our own `?t=<EmailSend.token>` lives, the same value the
+  // `link.clicked` webhook forwards in its payload — see
+  // server/utils/trackingSync.ts for how it's used to replay hits the
+  // webhook never managed to deliver.
+  query: string
+  // Unix seconds.
+  timestamp: number
+}
+
+/** GET /api/logs/events — raw (non-aggregated) access-log rows for one
+ * slug, newest first, within [startAt, endAt] (unix seconds, inclusive).
+ * Capped server-side at the Sink deployment's `listQueryLimit` (500 by
+ * default) per call — see trackingSync.ts's fetchAllSinkEvents for how a
+ * wider window is paginated across multiple calls. */
+export async function listSinkEvents(domain: string, token: string, params: { slug: string, startAt: number, endAt: number, limit?: number }): Promise<SinkLogEvent[]> {
+  const query = new URLSearchParams({
+    slug: params.slug,
+    startAt: String(params.startAt),
+    endAt: String(params.endAt),
+    limit: String(params.limit ?? 500)
+  })
+  return sinkRequest<SinkLogEvent[]>(domain, token, `/api/logs/events?${query.toString()}`)
+}
