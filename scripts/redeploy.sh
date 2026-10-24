@@ -14,6 +14,13 @@
 # script works whether ip-warmup has never been deployed on this box yet,
 # or is already running.
 #
+# Important: every env var that ends up embedded in either app's client
+# bundle (OTHER_APP_URL, read via `runtimeConfig.public` in nuxt.config.ts)
+# must be finalized in .env BEFORE that app's `pnpm run build` runs - Nuxt
+# bakes those values in at build time, so setting them after a build (and
+# just restarting the systemd service) has no effect. That's why all env
+# prep for both apps happens up front, before either app is built.
+#
 # Run as root (or via sudo), from inside the repo, after
 # ./scripts/setup.sh has already been run once for vibemAIler itself:
 #
@@ -66,8 +73,9 @@ SERVICE_NAME="vibemailer"
 
 IP_WARMUP_DIR="$APP_DIR/ip-warmup"
 IP_WARMUP_SERVICE_NAME="ip-warmup"
+IP_WARMUP_ENV_FILE="$IP_WARMUP_DIR/.env"
 # ip-warmup shares vibemAIler's Postgres role/database rather than getting
-# its own - separated by schema instead (see the DATABASE_URL block below).
+# its own - separated by schema instead.
 IP_WARMUP_DB_SCHEMA="ip_warmup"
 IP_WARMUP_PORT=3002
 # Override with: IP_WARMUP_DOMAIN=other.domain.com sudo -E ./scripts/redeploy.sh
@@ -77,6 +85,9 @@ NGINX_SSL_DIR="/etc/nginx/ssl"
 [[ -f "$APP_DIR/prisma/schema.prisma" ]] || die "Couldn't find prisma/schema.prisma next to this script."
 [[ -f "$APP_DIR/.env" ]] || die "No .env found at $APP_DIR/.env — run ./scripts/setup.sh first."
 id "$APP_USER" >/dev/null 2>&1 || die "System user '$APP_USER' doesn't exist — run ./scripts/setup.sh first."
+
+IP_WARMUP_PRESENT=false
+[[ -f "$IP_WARMUP_DIR/prisma/schema.prisma" ]] && IP_WARMUP_PRESENT=true
 
 # ---------------------------------------------------------------------------
 # 0. Pull latest code (both apps, since ip-warmup lives inside this repo)
@@ -99,50 +110,24 @@ if [[ -d "$APP_DIR/.git" ]]; then
     log "Pulling latest code..."
     git -C "$APP_DIR" pull --ff-only
     chown -R "$APP_USER":"$APP_USER" "$APP_DIR"
+    [[ -f "$IP_WARMUP_DIR/prisma/schema.prisma" ]] && IP_WARMUP_PRESENT=true
   fi
 else
   warn "$APP_DIR is not a git checkout — skipping 'git pull', deploying whatever is on disk."
 fi
 
 # ===========================================================================
-# Part 1: vibemAIler
+# Part 1: resolve every env var BEFORE either app builds (see header note)
 # ===========================================================================
 
-log "[vibemAIler] Installing deps, applying migrations, and rebuilding as $APP_USER..."
-sudo -u "$APP_USER" -H bash -c "
-  set -euo pipefail
-  cd '$APP_DIR'
-  pnpm install --frozen-lockfile
-  pnpm exec prisma generate
-  pnpm exec prisma migrate deploy
-  pnpm run build
-"
+log "[vibemAIler] Ensuring OTHER_APP_URL points at ip-warmup's real URL..."
+upsert_env_value "$APP_DIR/.env" "OTHER_APP_URL" "https://$IP_WARMUP_DOMAIN"
 
-log "[vibemAIler] Restarting $SERVICE_NAME..."
-systemctl restart "$SERVICE_NAME"
-
-# ===========================================================================
-# Part 2: ip-warmup
-# ===========================================================================
-
-if [[ ! -f "$IP_WARMUP_DIR/prisma/schema.prisma" ]]; then
-  warn "No $IP_WARMUP_DIR/prisma/schema.prisma found — skipping ip-warmup deploy (not checked out yet?)."
-else
+if [[ "$IP_WARMUP_PRESENT" == true ]]; then
   log "[ip-warmup] Ensuring ownership of $IP_WARMUP_DIR is $APP_USER..."
   chown -R "$APP_USER":"$APP_USER" "$IP_WARMUP_DIR"
 
-  log "[ip-warmup] Ensuring Redis is installed and running..."
-  if ! command -v redis-server >/dev/null 2>&1; then
-    apt-get update -y
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends redis-server
-  fi
-  systemctl enable --now redis-server
-
-  log "[ip-warmup] Ensuring Postgres is running (shares vibemAIler's role/database, different schema)..."
-  systemctl enable --now postgresql
-
   log "[ip-warmup] Ensuring .env exists..."
-  IP_WARMUP_ENV_FILE="$IP_WARMUP_DIR/.env"
   if [[ ! -f "$IP_WARMUP_ENV_FILE" ]]; then
     cat > "$IP_WARMUP_ENV_FILE" <<EOF
 REDIS_URL="redis://localhost:6379"
@@ -173,9 +158,45 @@ EOF
   # real production URL (local dev defaults to localhost ports instead).
   VIBE_PUBLIC_URL="$(read_env_value "$APP_DIR/.env" "PUBLIC_BASE_URL")"
   if [[ -n "$VIBE_PUBLIC_URL" ]]; then
+    log "[ip-warmup] Ensuring OTHER_APP_URL points at vibemAIler's real URL..."
     upsert_env_value "$IP_WARMUP_ENV_FILE" "OTHER_APP_URL" "$VIBE_PUBLIC_URL"
   fi
-  upsert_env_value "$APP_DIR/.env" "OTHER_APP_URL" "https://$IP_WARMUP_DOMAIN"
+else
+  warn "No $IP_WARMUP_DIR/prisma/schema.prisma found — skipping ip-warmup entirely (not checked out yet?)."
+fi
+
+# ===========================================================================
+# Part 2: vibemAIler - install, migrate, build (.env is now final), restart
+# ===========================================================================
+
+log "[vibemAIler] Installing deps, applying migrations, and rebuilding as $APP_USER..."
+sudo -u "$APP_USER" -H bash -c "
+  set -euo pipefail
+  cd '$APP_DIR'
+  pnpm install --frozen-lockfile
+  pnpm exec prisma generate
+  pnpm exec prisma migrate deploy
+  pnpm run build
+"
+
+log "[vibemAIler] Restarting $SERVICE_NAME..."
+systemctl restart "$SERVICE_NAME"
+
+# ===========================================================================
+# Part 3: ip-warmup - infra, install, migrate, build (.env is now final),
+# systemd service, Cloudflare Origin CA cert + Nginx vhost, restart
+# ===========================================================================
+
+if [[ "$IP_WARMUP_PRESENT" == true ]]; then
+  log "[ip-warmup] Ensuring Redis is installed and running..."
+  if ! command -v redis-server >/dev/null 2>&1; then
+    apt-get update -y
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends redis-server
+  fi
+  systemctl enable --now redis-server
+
+  log "[ip-warmup] Ensuring Postgres is running (shares vibemAIler's role/database, different schema)..."
+  systemctl enable --now postgresql
 
   log "[ip-warmup] Installing deps, applying migrations, and rebuilding as $APP_USER..."
   sudo -u "$APP_USER" -H bash -c "
@@ -288,13 +309,7 @@ EOF
   ln -sf "/etc/nginx/sites-available/$IP_WARMUP_SERVICE_NAME" "/etc/nginx/sites-enabled/$IP_WARMUP_SERVICE_NAME"
   nginx -t
   systemctl reload nginx
-
-  # Restart once more in case OTHER_APP_URL was just upserted above.
-  systemctl restart "$IP_WARMUP_SERVICE_NAME"
 fi
-
-# Restart vibemAIler again too, in case its OTHER_APP_URL was just upserted.
-systemctl restart "$SERVICE_NAME"
 
 sleep 2
 systemctl --no-pager status "$SERVICE_NAME" || true
