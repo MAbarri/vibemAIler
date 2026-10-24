@@ -16,9 +16,11 @@ Built with [Nuxt 3](https://nuxt.com) (Vue + Nitro server), [Nuxt UI](https://ui
 > A sibling app, `./ip-warmup` (the IP warmup orchestration system), is
 > committed as a subfolder of this repo so `scripts/redeploy.sh` can deploy
 > both from one `git pull` - it's still a fully separate Nuxt app (own
-> `package.json`, own database, own systemd service/port in production),
-> linked to via the sidebar's "Open IP Warmup" button. See the top-level
-> [`../README.md`](../README.md) for how that's set up.
+> `package.json`, own systemd service/port in production), linked to via the
+> sidebar's "Open IP Warmup" button. It shares this app's Postgres
+> role/database though, in its own `ip_warmup` schema rather than a
+> separate database - see `scripts/sync-ip-warmup-env.sh`. See the
+> top-level [`../README.md`](../README.md) for how that's set up.
 
 ## Requirements
 
@@ -146,9 +148,11 @@ Both scripts are safe to re-run (they skip steps that already look done).
 the same VPS, served on its own subdomain
 (`warmup.amazonhomepicks.com` by default - override with
 `IP_WARMUP_DOMAIN=other.domain.com sudo -E ./scripts/redeploy.sh`) proxied to
-`127.0.0.1:3002`, as a separate systemd service (`ip-warmup`) with its own
-Postgres database and Redis instance. The first run provisions everything
-that app needs (Redis, its database, its `.env`, its own Cloudflare Origin CA
+`127.0.0.1:3002`, as a separate systemd service (`ip-warmup`) that shares
+this app's Postgres role/database (its own `ip_warmup` schema, derived
+automatically from this app's `DATABASE_URL` - see "Shared database" in the
+top-level README) and has its own Redis instance. The first run provisions
+everything that app needs (Redis, its `.env`, its own Cloudflare Origin CA
 certificate + Nginx vhost) that `setup.sh` doesn't already cover; later runs
 just reinstall/rebuild/restart it like vibemAIler.
 

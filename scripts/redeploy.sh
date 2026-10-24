@@ -3,13 +3,16 @@
 # Redeploys vibemAIler AND its sibling app, ip-warmup (committed as a
 # subfolder of this repo at ./ip-warmup purely so both can be fetched and
 # deployed from one `git pull` - they remain fully separate Nuxt apps with
-# their own package.json/database/systemd service/port). Pulls latest code,
-# reinstalls deps, applies any new Prisma migrations, rebuilds, and restarts
-# each app's systemd service. For ip-warmup specifically, also provisions
-# whatever production infra is still missing (idempotently): Redis, its
-# Postgres role/db, its .env, its Cloudflare Origin CA cert + Nginx vhost,
-# and its systemd service - so this script works whether ip-warmup has
-# never been deployed on this box yet, or is already running.
+# their own package.json/systemd service/port, but share vibemAIler's
+# Postgres role/database, separated by schema (public for vibemAIler,
+# ip_warmup for ip-warmup) instead of each having its own). Pulls latest
+# code, reinstalls deps, applies any new Prisma migrations, rebuilds, and
+# restarts each app's systemd service. For ip-warmup specifically, also
+# provisions whatever production infra is still missing (idempotently):
+# Redis, its .env (DATABASE_URL derived from vibemAIler's own .env), its
+# Cloudflare Origin CA cert + Nginx vhost, and its systemd service - so this
+# script works whether ip-warmup has never been deployed on this box yet,
+# or is already running.
 #
 # Run as root (or via sudo), from inside the repo, after
 # ./scripts/setup.sh has already been run once for vibemAIler itself:
@@ -46,6 +49,12 @@ upsert_env_value() {
   fi
 }
 
+# Replaces (or adds) the ?schema=... query parameter on a Postgres URL.
+set_url_schema() {
+  local url="$1" schema="$2"
+  echo "${url%%\?*}?schema=${schema}"
+}
+
 if [[ $EUID -ne 0 ]]; then
   die "Run this as root (e.g. sudo ./scripts/redeploy.sh)."
 fi
@@ -57,8 +66,9 @@ SERVICE_NAME="vibemailer"
 
 IP_WARMUP_DIR="$APP_DIR/ip-warmup"
 IP_WARMUP_SERVICE_NAME="ip-warmup"
-IP_WARMUP_DB_NAME="ip_warmup"
-IP_WARMUP_DB_USER="ip_warmup"
+# ip-warmup shares vibemAIler's Postgres role/database rather than getting
+# its own - separated by schema instead (see the DATABASE_URL block below).
+IP_WARMUP_DB_SCHEMA="ip_warmup"
 IP_WARMUP_PORT=3002
 # Override with: IP_WARMUP_DOMAIN=other.domain.com sudo -E ./scripts/redeploy.sh
 IP_WARMUP_DOMAIN="${IP_WARMUP_DOMAIN:-warmup.amazonhomepicks.com}"
@@ -128,34 +138,13 @@ else
   fi
   systemctl enable --now redis-server
 
-  log "[ip-warmup] Ensuring Postgres role/database exist..."
+  log "[ip-warmup] Ensuring Postgres is running (shares vibemAIler's role/database, different schema)..."
   systemctl enable --now postgresql
-  IP_WARMUP_DB_PASSWORD=""
-  ROLE_EXISTS="$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='$IP_WARMUP_DB_USER'" || true)"
-  if [[ "$ROLE_EXISTS" == "1" ]]; then
-    log "[ip-warmup] Postgres role '$IP_WARMUP_DB_USER' already exists, leaving its password as-is."
-  else
-    log "[ip-warmup] Creating Postgres role '$IP_WARMUP_DB_USER'..."
-    IP_WARMUP_DB_PASSWORD="$(openssl rand -base64 24 | tr -d '/+=')"
-    sudo -u postgres psql -c "CREATE ROLE \"$IP_WARMUP_DB_USER\" WITH LOGIN PASSWORD '$IP_WARMUP_DB_PASSWORD';"
-  fi
-  DB_EXISTS="$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='$IP_WARMUP_DB_NAME'" || true)"
-  if [[ "$DB_EXISTS" == "1" ]]; then
-    log "[ip-warmup] Database '$IP_WARMUP_DB_NAME' already exists, skipping creation."
-  else
-    log "[ip-warmup] Creating database '$IP_WARMUP_DB_NAME' (owned by $IP_WARMUP_DB_USER)..."
-    sudo -u postgres psql -c "CREATE DATABASE \"$IP_WARMUP_DB_NAME\" OWNER \"$IP_WARMUP_DB_USER\";"
-  fi
 
   log "[ip-warmup] Ensuring .env exists..."
   IP_WARMUP_ENV_FILE="$IP_WARMUP_DIR/.env"
   if [[ ! -f "$IP_WARMUP_ENV_FILE" ]]; then
-    DB_URL_PASSWORD_PART="$IP_WARMUP_DB_PASSWORD"
-    if [[ -z "$DB_URL_PASSWORD_PART" ]]; then
-      DB_URL_PASSWORD_PART="REPLACE_ME_EXISTING_DB_PASSWORD"
-    fi
     cat > "$IP_WARMUP_ENV_FILE" <<EOF
-DATABASE_URL="postgresql://$IP_WARMUP_DB_USER:$DB_URL_PASSWORD_PART@localhost:5432/$IP_WARMUP_DB_NAME?schema=public"
 REDIS_URL="redis://localhost:6379"
 
 POWERMTA_ACCOUNTING_LOG_PATH="/var/log/pmta/acct.csv"
@@ -169,12 +158,16 @@ ENCRYPTION_KEY="$(openssl rand -base64 32)"
 EOF
     chown "$APP_USER":"$APP_USER" "$IP_WARMUP_ENV_FILE"
     chmod 600 "$IP_WARMUP_ENV_FILE"
-    if [[ "$DB_URL_PASSWORD_PART" == "REPLACE_ME_EXISTING_DB_PASSWORD" ]]; then
-      warn "Edit $IP_WARMUP_ENV_FILE and replace REPLACE_ME_EXISTING_DB_PASSWORD with the real password for the existing '$IP_WARMUP_DB_USER' Postgres role before starting the service."
-    fi
   else
-    log "[ip-warmup] $IP_WARMUP_ENV_FILE already exists, leaving it as-is."
+    log "[ip-warmup] $IP_WARMUP_ENV_FILE already exists, leaving its existing keys as-is."
   fi
+
+  # Same Postgres role/database as vibemAIler (read from its own .env, which
+  # setup.sh already wrote), just a different schema - no separate role/db
+  # to provision for ip-warmup.
+  VIBE_DATABASE_URL="$(read_env_value "$APP_DIR/.env" "DATABASE_URL")"
+  [[ -n "$VIBE_DATABASE_URL" ]] || die "DATABASE_URL not found in $APP_DIR/.env — can't derive ip-warmup's."
+  upsert_env_value "$IP_WARMUP_ENV_FILE" "DATABASE_URL" "$(set_url_schema "$VIBE_DATABASE_URL" "$IP_WARMUP_DB_SCHEMA")"
 
   # Cross-link each app's "open other app" sidebar button to the other's
   # real production URL (local dev defaults to localhost ports instead).

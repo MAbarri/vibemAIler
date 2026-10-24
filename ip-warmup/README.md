@@ -9,10 +9,14 @@ PowerMTA/seed accounts exist) the feedback ingestion that drives both.
 > This app lives nested inside a sibling app's git repo, `../` (vibemAIler, a
 > cold-email sender platform), purely so one `git clone`/`git pull` on the
 > VPS can fetch and deploy both. It's still a fully separate Nuxt app - own
-> `package.json`, own database, own production systemd service/port -
-> linked to via the sidebar's "Open vibemAIler" button. See the top-level
-> [`../../README.md`](../../README.md) for how that's set up, and
-> `../scripts/redeploy.sh` for how both get deployed together.
+> `package.json`, own production systemd service/port - linked to via the
+> sidebar's "Open vibemAIler" button. It does share vibemAIler's Postgres
+> role/database though, separated by schema (`ip_warmup` here, `public` for
+> vibemAIler) rather than having its own database - see
+> `../scripts/sync-ip-warmup-env.sh` (local dev) and `../scripts/redeploy.sh`
+> (production), which derive `DATABASE_URL` from vibemAIler's own
+> automatically. See the top-level [`../../README.md`](../../README.md) for
+> the full picture.
 
 ## What's here so far
 
@@ -105,11 +109,18 @@ made campaign dispatch report false "no quota" results.
 
 ## Local setup
 
-1. Copy the env file and adjust if needed:
+1. Make sure vibemAIler's own `.env` exists and has a working `DATABASE_URL`
+   (see `../README.md`/`../.env.example`), then derive this app's
+   `DATABASE_URL` (and `OTHER_APP_URL`) from it:
 
    ```bash
-   cp .env.example .env
+   ../scripts/sync-ip-warmup-env.sh
    ```
+
+   This copies `.env.example` to `.env` here if it doesn't exist yet, then
+   sets `DATABASE_URL` to the same Postgres connection as vibemAIler, just
+   with its own `ip_warmup` schema instead of a separate database. Re-run it
+   any time vibemAIler's `DATABASE_URL` changes.
 
 2. Start Postgres + Redis:
 
@@ -119,7 +130,9 @@ made campaign dispatch report false "no quota" results.
 
    > Note: the Postgres container is mapped to host port **55432**, not 5432,
    > to avoid clashing with any native Postgres already running on the
-   > machine. Adjust `docker-compose.yml` / `.env` together if you change this.
+   > machine, and creates the shared `vibemailer` database both apps use
+   > (see "Shared database" in the top-level README). Adjust
+   > `docker-compose.yml` / `.env` together if you change this.
 
 3. Install dependencies and apply the schema:
 

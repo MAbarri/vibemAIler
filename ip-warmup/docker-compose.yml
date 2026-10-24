@@ -1,11 +1,15 @@
 services:
+  # Shared by both apps in local dev: vibemAIler and ip-warmup use the same
+  # Postgres role + "vibemailer" database, separated by Postgres schema
+  # (public for vibemAIler, ip_warmup for ip-warmup) instead of separate
+  # databases. Redis is only used by ip-warmup (BullMQ).
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: warmup
       POSTGRES_PASSWORD: warmup
-      POSTGRES_DB: ip_warmup
+      POSTGRES_DB: vibemailer
     ports:
       - "55432:5432"
     volumes:
