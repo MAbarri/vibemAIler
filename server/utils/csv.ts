@@ -1,5 +1,9 @@
 export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
+/** Looser check used for sender credential logins (see parseCredentials below) -
+ *  just "non-empty, no whitespace" rather than requiring email shape. */
+const CREDENTIAL_LOGIN_RE = /^\S+$/
+
 /** Splits a CSV line respecting simple double-quoted fields. */
 function splitLine(line: string): string[] {
   const out: string[] = []
@@ -66,7 +70,11 @@ export interface ParsedCredential {
   password: string
 }
 
-/** Parses an "email,username,display_name,password" credentials CSV. Skips an optional header row. */
+/** Parses an "email,username,display_name,password" credentials CSV. Skips an optional header row.
+ *  The first column is historically "email" since providers like Gmail require the full mailbox
+ *  address as the SMTP AUTH login - but it isn't required to be email-shaped: some self-hosted
+ *  MTAs (e.g. PowerMTA's <smtp-user> directive) use a plain token instead and reject '@' outright,
+ *  so this only requires a non-empty, whitespace-free login rather than enforcing email shape. */
 export function parseCredentials(content: string): ParsedCredential[] {
   const creds: ParsedCredential[] = []
   for (const line of rawLines(content)) {
@@ -76,7 +84,11 @@ export function parseCredentials(content: string): ParsedCredential[] {
     const username = cols[1] || ''
     const displayName = cols[2] || ''
     const password = cols[3] || ''
-    if (!EMAIL_RE.test(email) || !username || !password) continue // skips header rows
+    if (!CREDENTIAL_LOGIN_RE.test(email) || !username || !password) continue
+    // A literal "email,username,display_name,password" header row would otherwise now pass
+    // the check above (it's non-empty and whitespace-free) - this used to be filtered out for
+    // free back when "email" had to look like an actual email address. Guard for it explicitly.
+    if (email.toLowerCase() === 'email' && username.toLowerCase() === 'username' && password.toLowerCase() === 'password') continue
     creds.push({ email, username, displayName, password })
   }
   return creds
