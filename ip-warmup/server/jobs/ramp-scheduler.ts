@@ -1,0 +1,230 @@
+import { prisma } from '../lib/prisma'
+import { computeDailyTarget, STEADY_STATE_CEILING } from '../lib/ramp-schedule'
+import { evaluateHealth, type HealthMetrics, type Action } from '../lib/decision-engine'
+import { utcDayStart, utcDayAfter } from '../lib/date'
+import type { IspGroup, IpStatus } from '@prisma/client'
+
+/**
+ * Computes a rolling-window health snapshot for one IP from the events
+ * tables. Window defaults to 24h, matching IP_WARMUP_PLAN.md section 6
+ * ("rolling 24h and rolling 7-day windows" - this covers the 24h check;
+ * a parallel 7-day call with a wider window covers the other).
+ */
+export async function computeHealthMetrics(
+  ipId: number,
+  windowHours = 24,
+): Promise<HealthMetrics> {
+  const since = new Date(Date.now() - windowHours * 60 * 60 * 1000)
+
+  const [sent, hardBounces, softBounces, spamtrapHits, complaints] = await Promise.all([
+    prisma.sendEvent.count({ where: { ipId, sentAt: { gte: since } } }),
+    prisma.bounceEvent.count({
+      where: { ipId, bounceType: 'hard', occurredAt: { gte: since } },
+    }),
+    prisma.bounceEvent.count({
+      where: { ipId, bounceType: { in: ['soft', 'deferral'] }, occurredAt: { gte: since } },
+    }),
+    prisma.bounceEvent.count({
+      where: { ipId, bounceType: 'spamtrap_suspected', occurredAt: { gte: since } },
+    }),
+    prisma.complaintEvent.count({ where: { ipId, occurredAt: { gte: since } } }),
+  ])
+
+  const denominator = Math.max(sent, 1)
+
+  // TODO(Phase 2): wire in real SNDS / Google Postmaster Tools / DNSBL /
+  // seed-placement lookups here. Defaulting to the healthiest case keeps
+  // the scheduler usable before those integrations exist, rather than
+  // blocking Phase 1 Day 1 on all of them.
+  return {
+    complaintRate: complaints / denominator,
+    hardBounceRate: hardBounces / denominator,
+    softBounceRate: softBounces / denominator,
+    spamtrapHits,
+    blacklistHit: false,
+    snds: undefined,
+    gmailSpamRate: undefined,
+    seedSpamPlacement: false,
+    seedSpamPlacementRepeated: false,
+  }
+}
+
+/**
+ * Automatic path: evaluates real health metrics, runs them through the
+ * decision engine, and applies whatever it decides. Call once per IP per
+ * day (see server/jobs/scheduler.ts for the BullMQ wiring).
+ */
+export async function planNextDay(ipId: number) {
+  const ip = await prisma.ipPool.findUniqueOrThrow({ where: { id: ipId } })
+  const metrics = await computeHealthMetrics(ipId)
+  const decision = evaluateHealth(metrics)
+
+  const nextDay = resolveNextWarmupDay(ip.warmupDay, decision.action)
+
+  return applyDecision(ip.id, ip.warmupDay, ip.status, {
+    action: decision.action,
+    reasons: decision.reasons,
+    nextDay,
+    manual: false,
+    metricsSnapshot: metrics,
+  })
+}
+
+export type ManualAction = 'pause' | 'resume' | 'freeze' | 'force_advance' | 'rollback_50'
+
+/**
+ * Manual override path, backing the dashboard's per-IP control buttons
+ * (IP_WARMUP_PLAN.md section 7 / dashboard plan). Bypasses the decision
+ * engine entirely - an operator is making an explicit call, not the
+ * automation - but still goes through the same audit log and warmup_state
+ * write path as the automatic one.
+ */
+export async function applyManualAction(ipId: number, action: ManualAction) {
+  const ip = await prisma.ipPool.findUniqueOrThrow({ where: { id: ipId } })
+
+  switch (action) {
+    case 'pause':
+      return applyDecision(ip.id, ip.warmupDay, ip.status, {
+        action: 'pause',
+        reasons: ['Manual override: paused by operator'],
+        nextDay: ip.warmupDay,
+        manual: true,
+        forceStatus: 'paused',
+      })
+    case 'resume':
+      return applyDecision(ip.id, ip.warmupDay, ip.status, {
+        action: 'freeze',
+        reasons: ['Manual override: resumed from pause (automatic scheduling resumes next cycle)'],
+        nextDay: ip.warmupDay,
+        manual: true,
+        forceStatus: ip.warmupDay >= 28 ? 'steady_state' : 'warming',
+      })
+    case 'freeze':
+      return applyDecision(ip.id, ip.warmupDay, ip.status, {
+        action: 'freeze',
+        reasons: ['Manual override: frozen by operator'],
+        nextDay: ip.warmupDay,
+        manual: true,
+      })
+    case 'force_advance':
+      return applyDecision(ip.id, ip.warmupDay, ip.status, {
+        action: 'advance',
+        reasons: ['Manual override: forced advance by operator, bypassing health checks'],
+        nextDay: ip.warmupDay + 1,
+        manual: true,
+      })
+    case 'rollback_50': {
+      const currentTotal = computeDailyTarget(ip.warmupDay).total
+      const nextDay = findDayForTargetVolume(currentTotal * 0.5)
+      return applyDecision(ip.id, ip.warmupDay, ip.status, {
+        action: 'rollback_50',
+        reasons: ['Manual override: rolled back 50% by operator'],
+        nextDay,
+        manual: true,
+      })
+    }
+  }
+}
+
+interface ApplyDecisionInput {
+  action: Action
+  reasons: string[]
+  nextDay: number
+  manual: boolean
+  metricsSnapshot?: HealthMetrics
+  forceStatus?: IpStatus
+}
+
+/**
+ * Single write path shared by the automatic scheduler and manual overrides:
+ * writes tomorrow's per-ISP targets, advances/holds the IP's warmup_day and
+ * status, and records the decision in the audit log.
+ */
+async function applyDecision(
+  ipId: number,
+  previousWarmupDay: number,
+  currentStatus: IpStatus,
+  input: ApplyDecisionInput,
+) {
+  const target = computeDailyTarget(input.nextDay)
+
+  const tomorrow = utcDayAfter(utcDayStart())
+
+  const ispGroups: { group: IspGroup; volume: number }[] = [
+    { group: 'gmail', volume: target.gmail },
+    { group: 'outlook', volume: target.outlook },
+    { group: 'other', volume: target.other },
+  ]
+
+  const nextStatus: IpStatus =
+    input.forceStatus ??
+    (input.action === 'pause' ? 'paused' : input.nextDay >= 28 ? 'steady_state' : currentStatus)
+
+  const [, , decision] = await prisma.$transaction([
+    ...ispGroups.map(({ group, volume }) =>
+      prisma.warmupState.upsert({
+        where: { ipId_date_ispGroup: { ipId, date: tomorrow, ispGroup: group } },
+        update: { targetVolume: volume, status: 'planned' },
+        create: { ipId, date: tomorrow, ispGroup: group, targetVolume: volume, status: 'planned' },
+      }),
+    ),
+    prisma.ipPool.update({
+      where: { id: ipId },
+      data: { warmupDay: input.nextDay, status: nextStatus },
+    }),
+    prisma.engineDecision.create({
+      data: {
+        ipId,
+        action: input.action,
+        reasons: input.reasons,
+        previousWarmupDay,
+        nextWarmupDay: input.nextDay,
+        manual: input.manual,
+        metricsSnapshot: input.metricsSnapshot ? (input.metricsSnapshot as object) : undefined,
+      },
+    }),
+  ])
+
+  return { decision, nextDay: input.nextDay, target }
+}
+
+export function resolveNextWarmupDay(currentDay: number, action: Action): number {
+  switch (action) {
+    case 'advance':
+      return currentDay + 1
+    case 'freeze':
+      return currentDay // re-propose the same day's target, don't grow
+    case 'rollback_50': {
+      // "Roll back volume by 50%" (plan section 6) means half of *today's*
+      // proposed total, not half the day index - the ramp curve isn't
+      // linear, so day/2 would not land anywhere near half the volume.
+      // Find the day on the curve whose total is closest to that target
+      // instead, so warmupDay stays the single source of truth for volume.
+      const currentTotal = computeDailyTarget(currentDay).total
+      return findDayForTargetVolume(currentTotal * 0.5)
+    }
+    case 'pause':
+      return currentDay // frozen in place until a human resumes it
+  }
+}
+
+/**
+ * Finds the warmup day (1..28, flat ceiling after) whose proposed total
+ * volume is closest to `targetVolume`. Used to translate a percentage
+ * rollback into a day index that keeps computeDailyTarget as the single
+ * source of truth for "what does day N actually send".
+ */
+function findDayForTargetVolume(targetVolume: number): number {
+  if (targetVolume >= STEADY_STATE_CEILING) return 28
+
+  let bestDay = 1
+  let bestDiff = Infinity
+  for (let day = 1; day <= 28; day++) {
+    const diff = Math.abs(computeDailyTarget(day).total - targetVolume)
+    if (diff < bestDiff) {
+      bestDiff = diff
+      bestDay = day
+    }
+  }
+  return bestDay
+}

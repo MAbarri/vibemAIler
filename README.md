@@ -13,6 +13,13 @@ Built with [Nuxt 3](https://nuxt.com) (Vue + Nitro server), [Nuxt UI](https://ui
 [Prisma](https://www.prisma.io) (Postgres driver adapter), and
 [nodemailer](https://nodemailer.com).
 
+> A sibling app, `./ip-warmup` (the IP warmup orchestration system), is
+> committed as a subfolder of this repo so `scripts/redeploy.sh` can deploy
+> both from one `git pull` - it's still a fully separate Nuxt app (own
+> `package.json`, own database, own systemd service/port in production),
+> linked to via the sidebar's "Open IP Warmup" button. See the top-level
+> [`../README.md`](../README.md) for how that's set up.
+
 ## Requirements
 
 - **Node.js 22+** (the production build pipeline uses a CSS minifier that
@@ -134,6 +141,16 @@ sudo ./scripts/redeploy.sh
 ```
 
 Both scripts are safe to re-run (they skip steps that already look done).
+
+`redeploy.sh` also deploys the sibling `ip-warmup` app (see `./ip-warmup`) on
+the same VPS, served on its own subdomain
+(`warmup.amazonhomepicks.com` by default - override with
+`IP_WARMUP_DOMAIN=other.domain.com sudo -E ./scripts/redeploy.sh`) proxied to
+`127.0.0.1:3002`, as a separate systemd service (`ip-warmup`) with its own
+Postgres database and Redis instance. The first run provisions everything
+that app needs (Redis, its database, its `.env`, its own Cloudflare Origin CA
+certificate + Nginx vhost) that `setup.sh` doesn't already cover; later runs
+just reinstall/rebuild/restart it like vibemAIler.
 
 ## Architecture
 

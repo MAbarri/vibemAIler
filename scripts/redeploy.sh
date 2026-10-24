@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 #
-# Redeploys the vibemAIler app after code changes: reinstalls deps, applies
-# any new Prisma migrations, rebuilds, and restarts the systemd service.
+# Redeploys vibemAIler AND its sibling app, ip-warmup (committed as a
+# subfolder of this repo at ./ip-warmup purely so both can be fetched and
+# deployed from one `git pull` - they remain fully separate Nuxt apps with
+# their own package.json/database/systemd service/port). Pulls latest code,
+# reinstalls deps, applies any new Prisma migrations, rebuilds, and restarts
+# each app's systemd service. For ip-warmup specifically, also provisions
+# whatever production infra is still missing (idempotently): Redis, its
+# Postgres role/db, its .env, its Cloudflare Origin CA cert + Nginx vhost,
+# and its systemd service - so this script works whether ip-warmup has
+# never been deployed on this box yet, or is already running.
 #
-# Run as root (or via sudo), from inside the repo, after ./scripts/setup.sh
-# has already been run once:
+# Run as root (or via sudo), from inside the repo, after
+# ./scripts/setup.sh has already been run once for vibemAIler itself:
 #
 #   sudo ./scripts/redeploy.sh
 #
@@ -12,11 +20,31 @@ set -euo pipefail
 
 BOLD=$'\033[1m'
 GREEN=$'\033[32m'
+YELLOW=$'\033[33m'
 RED=$'\033[31m'
 RESET=$'\033[0m'
 
 log()  { echo "${GREEN}==>${RESET} ${BOLD}$*${RESET}"; }
+warn() { echo "${YELLOW}==> warning:${RESET} $*"; }
 die()  { echo "${RED}==> error:${RESET} $*" >&2; exit 1; }
+
+# Reads KEY="value" (or KEY=value) out of an env file. Empty if not present.
+read_env_value() {
+  local file="$1" key="$2"
+  [[ -f "$file" ]] || return 0
+  grep -E "^${key}=" "$file" | tail -n1 | sed -E "s/^${key}=//; s/^\"(.*)\"$/\1/"
+}
+
+# Sets KEY="value" in an env file, replacing an existing line for that key
+# or appending a new one. Idempotent.
+upsert_env_value() {
+  local file="$1" key="$2" value="$3"
+  if [[ -f "$file" ]] && grep -qE "^${key}=" "$file"; then
+    sed -i -E "s#^${key}=.*#${key}=\"${value}\"#" "$file"
+  else
+    echo "${key}=\"${value}\"" >> "$file"
+  fi
+}
 
 if [[ $EUID -ne 0 ]]; then
   die "Run this as root (e.g. sudo ./scripts/redeploy.sh)."
@@ -27,11 +55,50 @@ APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_USER="vibemailer"
 SERVICE_NAME="vibemailer"
 
+IP_WARMUP_DIR="$APP_DIR/ip-warmup"
+IP_WARMUP_SERVICE_NAME="ip-warmup"
+IP_WARMUP_DB_NAME="ip_warmup"
+IP_WARMUP_DB_USER="ip_warmup"
+IP_WARMUP_PORT=3002
+# Override with: IP_WARMUP_DOMAIN=other.domain.com sudo -E ./scripts/redeploy.sh
+IP_WARMUP_DOMAIN="${IP_WARMUP_DOMAIN:-warmup.amazonhomepicks.com}"
+NGINX_SSL_DIR="/etc/nginx/ssl"
+
 [[ -f "$APP_DIR/prisma/schema.prisma" ]] || die "Couldn't find prisma/schema.prisma next to this script."
 [[ -f "$APP_DIR/.env" ]] || die "No .env found at $APP_DIR/.env — run ./scripts/setup.sh first."
 id "$APP_USER" >/dev/null 2>&1 || die "System user '$APP_USER' doesn't exist — run ./scripts/setup.sh first."
 
-log "Installing deps, applying migrations, and rebuilding as $APP_USER..."
+# ---------------------------------------------------------------------------
+# 0. Pull latest code (both apps, since ip-warmup lives inside this repo)
+# ---------------------------------------------------------------------------
+#
+# Run as root (not as the restricted $APP_USER) since whoever originally
+# `git clone`d this repo (per setup.sh's instructions) is who has working
+# credentials for the remote (SSH key/agent, or an HTTPS token baked into
+# the remote URL) - the $APP_USER account has no shell/SSH access of its
+# own. Ownership is restored to $APP_USER right after.
+
+if [[ -d "$APP_DIR/.git" ]]; then
+  # Git refuses to touch a repo owned by a different user ("detected
+  # dangerous ownership") unless explicitly told it's fine - expected here
+  # since setup.sh chowns this directory to $APP_USER but we run git as root.
+  git config --global --add safe.directory "$APP_DIR"
+  if [[ -n "$(git -C "$APP_DIR" status --porcelain 2>/dev/null)" ]]; then
+    warn "Working tree has local changes — skipping 'git pull' so nothing gets clobbered. Pull manually if needed."
+  else
+    log "Pulling latest code..."
+    git -C "$APP_DIR" pull --ff-only
+    chown -R "$APP_USER":"$APP_USER" "$APP_DIR"
+  fi
+else
+  warn "$APP_DIR is not a git checkout — skipping 'git pull', deploying whatever is on disk."
+fi
+
+# ===========================================================================
+# Part 1: vibemAIler
+# ===========================================================================
+
+log "[vibemAIler] Installing deps, applying migrations, and rebuilding as $APP_USER..."
 sudo -u "$APP_USER" -H bash -c "
   set -euo pipefail
   cd '$APP_DIR'
@@ -41,12 +108,208 @@ sudo -u "$APP_USER" -H bash -c "
   pnpm run build
 "
 
-log "Restarting $SERVICE_NAME..."
+log "[vibemAIler] Restarting $SERVICE_NAME..."
+systemctl restart "$SERVICE_NAME"
+
+# ===========================================================================
+# Part 2: ip-warmup
+# ===========================================================================
+
+if [[ ! -f "$IP_WARMUP_DIR/prisma/schema.prisma" ]]; then
+  warn "No $IP_WARMUP_DIR/prisma/schema.prisma found — skipping ip-warmup deploy (not checked out yet?)."
+else
+  log "[ip-warmup] Ensuring ownership of $IP_WARMUP_DIR is $APP_USER..."
+  chown -R "$APP_USER":"$APP_USER" "$IP_WARMUP_DIR"
+
+  log "[ip-warmup] Ensuring Redis is installed and running..."
+  if ! command -v redis-server >/dev/null 2>&1; then
+    apt-get update -y
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends redis-server
+  fi
+  systemctl enable --now redis-server
+
+  log "[ip-warmup] Ensuring Postgres role/database exist..."
+  systemctl enable --now postgresql
+  IP_WARMUP_DB_PASSWORD=""
+  ROLE_EXISTS="$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='$IP_WARMUP_DB_USER'" || true)"
+  if [[ "$ROLE_EXISTS" == "1" ]]; then
+    log "[ip-warmup] Postgres role '$IP_WARMUP_DB_USER' already exists, leaving its password as-is."
+  else
+    log "[ip-warmup] Creating Postgres role '$IP_WARMUP_DB_USER'..."
+    IP_WARMUP_DB_PASSWORD="$(openssl rand -base64 24 | tr -d '/+=')"
+    sudo -u postgres psql -c "CREATE ROLE \"$IP_WARMUP_DB_USER\" WITH LOGIN PASSWORD '$IP_WARMUP_DB_PASSWORD';"
+  fi
+  DB_EXISTS="$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='$IP_WARMUP_DB_NAME'" || true)"
+  if [[ "$DB_EXISTS" == "1" ]]; then
+    log "[ip-warmup] Database '$IP_WARMUP_DB_NAME' already exists, skipping creation."
+  else
+    log "[ip-warmup] Creating database '$IP_WARMUP_DB_NAME' (owned by $IP_WARMUP_DB_USER)..."
+    sudo -u postgres psql -c "CREATE DATABASE \"$IP_WARMUP_DB_NAME\" OWNER \"$IP_WARMUP_DB_USER\";"
+  fi
+
+  log "[ip-warmup] Ensuring .env exists..."
+  IP_WARMUP_ENV_FILE="$IP_WARMUP_DIR/.env"
+  if [[ ! -f "$IP_WARMUP_ENV_FILE" ]]; then
+    DB_URL_PASSWORD_PART="$IP_WARMUP_DB_PASSWORD"
+    if [[ -z "$DB_URL_PASSWORD_PART" ]]; then
+      DB_URL_PASSWORD_PART="REPLACE_ME_EXISTING_DB_PASSWORD"
+    fi
+    cat > "$IP_WARMUP_ENV_FILE" <<EOF
+DATABASE_URL="postgresql://$IP_WARMUP_DB_USER:$DB_URL_PASSWORD_PART@localhost:5432/$IP_WARMUP_DB_NAME?schema=public"
+REDIS_URL="redis://localhost:6379"
+
+POWERMTA_ACCOUNTING_LOG_PATH="/var/log/pmta/acct.csv"
+
+GOOGLE_POSTMASTER_CLIENT_EMAIL=""
+GOOGLE_POSTMASTER_PRIVATE_KEY=""
+
+MICROSOFT_SNDS_API_KEY=""
+
+ENCRYPTION_KEY="$(openssl rand -base64 32)"
+EOF
+    chown "$APP_USER":"$APP_USER" "$IP_WARMUP_ENV_FILE"
+    chmod 600 "$IP_WARMUP_ENV_FILE"
+    if [[ "$DB_URL_PASSWORD_PART" == "REPLACE_ME_EXISTING_DB_PASSWORD" ]]; then
+      warn "Edit $IP_WARMUP_ENV_FILE and replace REPLACE_ME_EXISTING_DB_PASSWORD with the real password for the existing '$IP_WARMUP_DB_USER' Postgres role before starting the service."
+    fi
+  else
+    log "[ip-warmup] $IP_WARMUP_ENV_FILE already exists, leaving it as-is."
+  fi
+
+  # Cross-link each app's "open other app" sidebar button to the other's
+  # real production URL (local dev defaults to localhost ports instead).
+  VIBE_PUBLIC_URL="$(read_env_value "$APP_DIR/.env" "PUBLIC_BASE_URL")"
+  if [[ -n "$VIBE_PUBLIC_URL" ]]; then
+    upsert_env_value "$IP_WARMUP_ENV_FILE" "OTHER_APP_URL" "$VIBE_PUBLIC_URL"
+  fi
+  upsert_env_value "$APP_DIR/.env" "OTHER_APP_URL" "https://$IP_WARMUP_DOMAIN"
+
+  log "[ip-warmup] Installing deps, applying migrations, and rebuilding as $APP_USER..."
+  sudo -u "$APP_USER" -H bash -c "
+    set -euo pipefail
+    cd '$IP_WARMUP_DIR'
+    pnpm install --frozen-lockfile
+    pnpm exec prisma generate
+    pnpm exec prisma migrate deploy
+    pnpm run build
+  "
+
+  log "[ip-warmup] Writing systemd unit for $IP_WARMUP_SERVICE_NAME..."
+  cat > "/etc/systemd/system/$IP_WARMUP_SERVICE_NAME.service" <<EOF
+[Unit]
+Description=ip-warmup
+After=network.target postgresql.service redis-server.service
+Wants=postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=$APP_USER
+WorkingDirectory=$IP_WARMUP_DIR
+EnvironmentFile=$IP_WARMUP_DIR/.env
+Environment=NODE_ENV=production
+Environment=PORT=$IP_WARMUP_PORT
+Environment=HOST=127.0.0.1
+ExecStart=$(command -v node) $IP_WARMUP_DIR/.output/server/index.mjs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now "$IP_WARMUP_SERVICE_NAME"
+  systemctl restart "$IP_WARMUP_SERVICE_NAME"
+
+  log "[ip-warmup] Ensuring Cloudflare Origin CA certificate for $IP_WARMUP_DOMAIN..."
+  mkdir -p "$NGINX_SSL_DIR"
+  IP_WARMUP_ORIGIN_KEY="$NGINX_SSL_DIR/ip-warmup-origin.key"
+  IP_WARMUP_ORIGIN_CERT="$NGINX_SSL_DIR/ip-warmup-origin.pem"
+  IP_WARMUP_ORIGIN_CSR="$NGINX_SSL_DIR/ip-warmup-origin.csr"
+
+  if [[ -f "$IP_WARMUP_ORIGIN_CERT" && -f "$IP_WARMUP_ORIGIN_KEY" ]]; then
+    log "[ip-warmup] Cloudflare origin certificate already present at $IP_WARMUP_ORIGIN_CERT, skipping."
+  else
+    log "[ip-warmup] Generating a private key + CSR for the Cloudflare Origin CA certificate..."
+    openssl req -new -newkey rsa:2048 -nodes \
+      -keyout "$IP_WARMUP_ORIGIN_KEY" \
+      -out "$IP_WARMUP_ORIGIN_CSR" \
+      -subj "/CN=$IP_WARMUP_DOMAIN"
+    chmod 600 "$IP_WARMUP_ORIGIN_KEY"
+
+    echo
+    echo "${BOLD}--- Cloudflare Origin CA setup needed for $IP_WARMUP_DOMAIN ---${RESET}"
+    echo "1. In the Cloudflare dashboard for this domain, go to SSL/TLS -> Origin Server -> Create Certificate."
+    echo "2. Choose \"Use my private key and CSR\" and paste the CSR below:"
+    echo
+    cat "$IP_WARMUP_ORIGIN_CSR"
+    echo
+    echo "3. Create the certificate, then paste the PEM certificate Cloudflare gives you below."
+    echo "   Paste it, then on its own line type END and press enter:"
+    echo
+    IP_WARMUP_ORIGIN_CERT_TMP="$(mktemp)"
+    while IFS= read -r line; do
+      [[ "$line" == "END" ]] && break
+      echo "$line" >> "$IP_WARMUP_ORIGIN_CERT_TMP"
+    done
+    mv "$IP_WARMUP_ORIGIN_CERT_TMP" "$IP_WARMUP_ORIGIN_CERT"
+    chmod 644 "$IP_WARMUP_ORIGIN_CERT"
+    log "[ip-warmup] Saved origin certificate to $IP_WARMUP_ORIGIN_CERT."
+    echo "${BOLD}Also set $IP_WARMUP_DOMAIN's SSL/TLS mode to \"Full (strict)\" in the Cloudflare dashboard, and point its DNS A/AAAA record at this server.${RESET}"
+  fi
+
+  log "[ip-warmup] Writing Nginx site config for $IP_WARMUP_DOMAIN..."
+  cat > "/etc/nginx/sites-available/$IP_WARMUP_SERVICE_NAME" <<EOF
+server {
+    listen 80;
+    server_name $IP_WARMUP_DOMAIN;
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name $IP_WARMUP_DOMAIN;
+
+    ssl_certificate     $IP_WARMUP_ORIGIN_CERT;
+    ssl_certificate_key $IP_WARMUP_ORIGIN_KEY;
+
+    client_max_body_size 100m;
+    client_body_timeout 300s;
+
+    location / {
+        proxy_pass http://127.0.0.1:$IP_WARMUP_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+}
+EOF
+
+  ln -sf "/etc/nginx/sites-available/$IP_WARMUP_SERVICE_NAME" "/etc/nginx/sites-enabled/$IP_WARMUP_SERVICE_NAME"
+  nginx -t
+  systemctl reload nginx
+
+  # Restart once more in case OTHER_APP_URL was just upserted above.
+  systemctl restart "$IP_WARMUP_SERVICE_NAME"
+fi
+
+# Restart vibemAIler again too, in case its OTHER_APP_URL was just upserted.
 systemctl restart "$SERVICE_NAME"
 
 sleep 2
-systemctl --no-pager status "$SERVICE_NAME"
+systemctl --no-pager status "$SERVICE_NAME" || true
+if systemctl list-unit-files | grep -q "^$IP_WARMUP_SERVICE_NAME.service"; then
+  systemctl --no-pager status "$IP_WARMUP_SERVICE_NAME" || true
+fi
 
 echo
 echo "${GREEN}${BOLD}Redeploy complete.${RESET}"
-echo "Logs: journalctl -u $SERVICE_NAME -f"
+echo "vibemAIler logs:  journalctl -u $SERVICE_NAME -f"
+echo "ip-warmup logs:   journalctl -u $IP_WARMUP_SERVICE_NAME -f"

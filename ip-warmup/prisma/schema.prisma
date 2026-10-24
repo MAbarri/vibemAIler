@@ -1,0 +1,320 @@
+// IP Warmup System - data model
+// Mirrors the schema sketch in IP_WARMUP_PLAN.md (section 8)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum IpStatus {
+  warming
+  steady_state
+  frozen
+  paused
+  retired
+}
+
+enum WarmupStateStatus {
+  planned
+  in_progress
+  frozen
+  rolled_back
+}
+
+enum IspGroup {
+  gmail
+  outlook
+  other
+}
+
+enum BounceType {
+  hard
+  soft
+  block
+  deferral
+  spamtrap_suspected
+}
+
+enum ComplaintSource {
+  yahoo_fbl
+  microsoft_jmrp
+  other
+}
+
+enum EngagementType {
+  open
+  click
+}
+
+enum SeedProvider {
+  gmail_workspace
+  outlook
+}
+
+enum PlacementFolder {
+  inbox
+  spam
+  missing
+}
+
+enum SuppressionReason {
+  hard_bounce
+  complaint
+  unsubscribe
+}
+
+enum DecisionAction {
+  advance
+  freeze
+  rollback_50
+  pause
+}
+
+enum DnsCheckType {
+  spf
+  dkim
+  dmarc
+  ptr
+}
+
+enum DnsCheckStatus {
+  pass
+  warn
+  fail
+}
+
+/// One row per physical sending IP
+model IpPool {
+  id         Int      @id @default(autoincrement())
+  ipAddress  String   @unique @map("ip_address")
+  hostname   String
+  /// 0 = PoC, 1, 2, 3... for Phase 2 cohorts
+  cohort     Int
+  status     IpStatus @default(warming)
+  /// days since this IP started its own ramp
+  warmupDay  Int      @default(1) @map("warmup_day")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  warmupStates WarmupState[]
+  sendEvents   SendEvent[]
+  bounceEvents BounceEvent[]
+  complaintEvents ComplaintEvent[]
+  engineDecisions EngineDecision[]
+
+  @@map("ip_pool")
+}
+
+/// Daily computed targets per IP, per ISP group
+model WarmupState {
+  id           Int               @id @default(autoincrement())
+  ip           IpPool            @relation(fields: [ipId], references: [id])
+  ipId         Int               @map("ip_id")
+  date         DateTime          @db.Date
+  ispGroup     IspGroup          @map("isp_group")
+  targetVolume Int               @map("target_volume")
+  sentVolume   Int               @default(0) @map("sent_volume")
+  status       WarmupStateStatus @default(planned)
+
+  @@unique([ipId, date, ispGroup])
+  @@map("warmup_state")
+}
+
+enum CampaignStatus {
+  draft
+  active
+  archived
+}
+
+model Campaign {
+  id        Int            @id @default(autoincrement())
+  name      String
+  subject   String
+  /// additional subject lines rotated across sends, alongside `subject`
+  /// (IP_WARMUP_PLAN.md section 5 - avoid byte-identical repeated content)
+  subjectVariants String[] @default([]) @map("subject_variants")
+  fromName  String         @map("from_name")
+  fromEmail String         @map("from_email")
+  bodyHtml  String         @map("body_html")
+  listUnsubscribeMailto String? @map("list_unsubscribe_mailto")
+  listUnsubscribeUrl    String? @map("list_unsubscribe_url")
+  /// sends to engagement_proxy tiers <= this value (1 = most engaged only, 3 = everyone)
+  audienceTier Int           @default(1) @map("audience_tier")
+  status       CampaignStatus @default(draft)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  sendEvents SendEvent[]
+
+  @@map("campaigns")
+}
+
+/// Every send attempt, for volume accounting and joins to bounce/engagement
+model SendEvent {
+  id         BigInt   @id @default(autoincrement())
+  ip         IpPool   @relation(fields: [ipId], references: [id])
+  ipId       Int      @map("ip_id")
+  campaign   Campaign? @relation(fields: [campaignId], references: [id])
+  campaignId Int?     @map("campaign_id")
+  recipient  String
+  ispGroup   IspGroup @map("isp_group")
+  sentAt     DateTime @default(now()) @map("sent_at")
+  messageId  String?  @unique @map("message_id")
+
+  bounceEvents      BounceEvent[]
+  complaintEvents   ComplaintEvent[]
+  engagementEvents  EngagementEvent[]
+  placementChecks   PlacementCheck[]
+
+  @@map("send_events")
+}
+
+model BounceEvent {
+  id          BigInt     @id @default(autoincrement())
+  sendEvent   SendEvent? @relation(fields: [sendEventId], references: [id])
+  sendEventId BigInt?    @map("send_event_id")
+  ip          IpPool     @relation(fields: [ipId], references: [id])
+  ipId        Int        @map("ip_id")
+  bounceType  BounceType @map("bounce_type")
+  smtpCode    String?    @map("smtp_code")
+  reason      String?
+  occurredAt  DateTime   @default(now()) @map("occurred_at")
+
+  @@map("bounce_events")
+}
+
+model ComplaintEvent {
+  id          BigInt          @id @default(autoincrement())
+  sendEvent   SendEvent?      @relation(fields: [sendEventId], references: [id])
+  sendEventId BigInt?         @map("send_event_id")
+  ip          IpPool          @relation(fields: [ipId], references: [id])
+  ipId        Int             @map("ip_id")
+  source      ComplaintSource
+  occurredAt  DateTime        @default(now()) @map("occurred_at")
+
+  @@map("complaint_events")
+}
+
+model EngagementEvent {
+  id          BigInt         @id @default(autoincrement())
+  sendEvent   SendEvent      @relation(fields: [sendEventId], references: [id])
+  sendEventId BigInt         @map("send_event_id")
+  eventType   EngagementType @map("event_type")
+  occurredAt  DateTime       @default(now()) @map("occurred_at")
+
+  @@map("engagement_events")
+}
+
+model SeedAccount {
+  id             Int          @id @default(autoincrement())
+  provider       SeedProvider
+  address        String       @unique
+  /// human label for where the real credential lives (vault path, etc.)
+  credentialsRef String       @map("credentials_ref")
+  /// AES-256-GCM encrypted secret (app password / OAuth refresh token),
+  /// set via Settings - server/lib/secrets.ts. Never returned decrypted to the client.
+  encryptedSecret String?     @map("encrypted_secret")
+
+  placementChecks PlacementCheck[]
+
+  @@map("seed_accounts")
+}
+
+model PlacementCheck {
+  id            BigInt          @id @default(autoincrement())
+  seedAccount   SeedAccount     @relation(fields: [seedAccountId], references: [id])
+  seedAccountId Int             @map("seed_account_id")
+  sendEvent     SendEvent?      @relation(fields: [sendEventId], references: [id])
+  sendEventId   BigInt?         @map("send_event_id")
+  folder        PlacementFolder?
+  checkedAt     DateTime        @default(now()) @map("checked_at")
+
+  @@map("placement_checks")
+}
+
+model SuppressionList {
+  id        Int               @id @default(autoincrement())
+  recipient String            @unique
+  reason    SuppressionReason
+  createdAt DateTime          @default(now()) @map("created_at")
+
+  @@map("suppression_list")
+}
+
+/// Recency-based tiering input, sourced from the client's existing app DB
+model EngagementProxy {
+  recipient         String   @id
+  lastAppActivityAt DateTime? @map("last_app_activity_at")
+  /// 1 | 2 | 3, derived from recency
+  tier              Int
+
+  @@map("engagement_proxy")
+}
+
+/// Audit log of every decision the ramp scheduler / decision engine made
+/// (or a human made via a manual override), so the dashboard's alerts feed
+/// has real history to show instead of only the current state.
+model EngineDecision {
+  id                BigInt         @id @default(autoincrement())
+  ip                IpPool         @relation(fields: [ipId], references: [id])
+  ipId              Int            @map("ip_id")
+  action            DecisionAction
+  reasons           String[]
+  previousWarmupDay Int            @map("previous_warmup_day")
+  nextWarmupDay     Int            @map("next_warmup_day")
+  /// true if a human triggered this via a manual override endpoint,
+  /// false if the automatic scheduler produced it
+  manual            Boolean        @default(false)
+  /// raw HealthMetrics snapshot at decision time, for debugging
+  metricsSnapshot   Json?          @map("metrics_snapshot")
+  createdAt         DateTime       @default(now()) @map("created_at")
+
+  @@index([ipId, createdAt])
+  @@map("engine_decisions")
+}
+
+/// Domain(s) to run SPF/DKIM/DMARC checks against (IP_WARMUP_PLAN.md section 3
+/// & 9). rDNS/PTR checks don't need a separate config - they reuse ip_pool.hostname.
+model DnsConfigTarget {
+  id            Int      @id @default(autoincrement())
+  domain        String   @unique
+  /// DKIM selector(s) in use for this domain, e.g. ["pmta1"]
+  dkimSelectors String[] @map("dkim_selectors")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@map("dns_config_targets")
+}
+
+/// One row per individual check performed during a run, so regressions are
+/// visible over time instead of only the latest state.
+model DnsCheckRun {
+  id          Int            @id @default(autoincrement())
+  /// domain name or IP address being checked, depending on checkType
+  target      String
+  checkType   DnsCheckType   @map("check_type")
+  status      DnsCheckStatus
+  /// the raw DNS record value found, if any
+  recordValue String?        @map("record_value")
+  detail      String?
+  checkedAt   DateTime       @default(now()) @map("checked_at")
+
+  @@index([target, checkType, checkedAt])
+  @@map("dns_check_runs")
+}
+
+/// Generic key/value store for integration credentials (Google Postmaster
+/// Tools, Microsoft SNDS/JMRP, PowerMTA log path - IP_WARMUP_PLAN.md
+/// section 9). Secret values are AES-256-GCM encrypted at rest
+/// (server/lib/secrets.ts) and never returned decrypted to the client.
+model IntegrationSetting {
+  id             Int      @id @default(autoincrement())
+  key            String   @unique
+  /// encrypted if isSecret, plaintext otherwise (e.g. a file path)
+  value          String
+  isSecret       Boolean  @default(true) @map("is_secret")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@map("integration_settings")
+}

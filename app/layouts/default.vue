@@ -1,6 +1,7 @@
 <script setup lang="ts">
 const { user, clear } = useUserSession()
 const route = useRoute()
+const { public: { otherAppUrl } } = useRuntimeConfig()
 
 const links = [
   { label: 'Dashboard', icon: 'i-lucide-layout-dashboard', to: '/' },
@@ -44,6 +45,18 @@ async function logout() {
         color="neutral"
         block
         class="justify-start"
+      />
+
+      <!-- Sibling app (IP warmup orchestration) - separate process/deploy -->
+      <UButton
+        :to="otherAppUrl"
+        target="_blank"
+        icon="i-lucide-arrow-right-left"
+        label="Open IP Warmup"
+        variant="ghost"
+        color="neutral"
+        block
+        class="justify-start mt-auto"
       />
 
       <div class="mt-auto flex flex-col gap-2 pt-4">

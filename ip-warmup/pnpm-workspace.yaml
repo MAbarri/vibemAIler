@@ -1,0 +1,7 @@
+# Marks this directory as its own pnpm project root, so that pnpm doesn't
+# walk up and treat it as part of the parent vibemAIler workspace (it's
+# nested only so the VPS deploy scripts can fetch both apps from one git
+# repo - the two apps have independent dependencies/lockfiles/pnpm versions
+# and are not meant to share a node_modules tree).
+packages:
+  - '.'
