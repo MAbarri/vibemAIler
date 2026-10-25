@@ -16,11 +16,21 @@ if (process.env.NODE_ENV !== 'production') {
 /** Daily job: compute next day's per-IP/per-ISP targets (ramp-schedule + decision-engine). */
 export const rampSchedulerQueue = new Queue('ramp-scheduler', { connection: redisConnection })
 
-/** Ingests the PowerMTA accounting log into bounce_events/send_events. */
+/**
+ * Historically reserved for ingesting the PowerMTA accounting log, but
+ * ingestion ended up push-based instead (server/api/ingest/pmta-log.post.ts
+ * is called directly by scripts/pmta-log-shipper.sh, synchronously) since
+ * the PMTA box is a different machine with no local filesystem to tail.
+ * Left declared, unused, in case a future queued-retry path wants it.
+ */
 export const logIngestQueue = new Queue('log-ingest', { connection: redisConnection })
 
-/** Polls seed mailboxes (Gmail/Outlook) for inbox vs spam placement. */
+/** Polls seed mailboxes (Gmail/Outlook) for inbox vs spam placement. Out of
+ *  scope for this pass - seed monitoring has its own separate spec. */
 export const seedPollQueue = new Queue('seed-poll', { connection: redisConnection })
 
 /** Dispatches a campaign's recipients to PowerMTA respecting daily quotas. */
 export const campaignDispatchQueue = new Queue('campaign-dispatch', { connection: redisConnection })
+
+/** Polls Google Postmaster Tools / Microsoft SNDS / JMRP mailbox on a schedule. */
+export const reputationPollQueue = new Queue('reputation-poll', { connection: redisConnection })

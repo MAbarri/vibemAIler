@@ -79,6 +79,7 @@ enum DnsCheckType {
   dkim
   dmarc
   ptr
+  blacklist
 }
 
 enum DnsCheckStatus {

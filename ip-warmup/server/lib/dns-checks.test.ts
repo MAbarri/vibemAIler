@@ -1,17 +1,19 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 
-const { resolveTxt, reverse } = vi.hoisted(() => ({
+const { resolveTxt, reverse, resolve4 } = vi.hoisted(() => ({
   resolveTxt: vi.fn(),
   reverse: vi.fn(),
+  resolve4: vi.fn(),
 }))
 
-vi.mock('node:dns/promises', () => ({ resolveTxt, reverse }))
+vi.mock('node:dns/promises', () => ({ resolveTxt, reverse, resolve4 }))
 
-const { checkSpf, checkDmarc, checkDkim, checkPtr } = await import('./dns-checks')
+const { checkSpf, checkDmarc, checkDkim, checkPtr, checkDnsbl } = await import('./dns-checks')
 
 beforeEach(() => {
   resolveTxt.mockReset()
   reverse.mockReset()
+  resolve4.mockReset()
 })
 
 describe('checkSpf', () => {
@@ -107,5 +109,29 @@ describe('checkPtr', () => {
     reverse.mockRejectedValue(new Error('ENOTFOUND'))
     const result = await checkPtr('203.0.113.10', 'mta1.bulk.clientdomain.com')
     expect(result.status).toBe('fail')
+  })
+})
+
+describe('checkDnsbl', () => {
+  it('passes when the IP is not listed on any zone', async () => {
+    resolve4.mockRejectedValue(new Error('ENOTFOUND'))
+    const result = await checkDnsbl('203.0.113.10')
+    expect(result.status).toBe('pass')
+  })
+
+  it('fails and names the zone(s) when the IP is listed', async () => {
+    resolve4.mockImplementation(async (query: string) => {
+      if (query.includes('zen.spamhaus.org')) return ['127.0.0.2']
+      throw new Error('ENOTFOUND')
+    })
+    const result = await checkDnsbl('203.0.113.10')
+    expect(result.status).toBe('fail')
+    expect(result.detail).toMatch(/zen\.spamhaus\.org/)
+  })
+
+  it('queries the reversed IP octets against each zone', async () => {
+    resolve4.mockRejectedValue(new Error('ENOTFOUND'))
+    await checkDnsbl('203.0.113.10')
+    expect(resolve4).toHaveBeenCalledWith('10.113.0.203.zen.spamhaus.org')
   })
 })

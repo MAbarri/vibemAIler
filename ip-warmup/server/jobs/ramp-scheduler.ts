@@ -6,6 +6,36 @@ import { utcDayStart, utcDayAfter } from '../lib/date'
 import type { IspGroup, IpStatus } from '@prisma/client'
 
 /**
+ * Seeds TODAY's warmup_state row (not tomorrow's - see applyDecision,
+ * which always writes the *next* day) so a freshly-added IP can actually
+ * send starting immediately, instead of having zero quota until the next
+ * UTC day boundary. Call once, right after creating an IpPool row
+ * (server/api/ip-pool/index.post.ts). Safe to call again - upserts
+ * without clobbering any sentVolume already recorded.
+ */
+export async function seedInitialWarmupState(ipId: number, day = 1) {
+  const rampConfig = await loadRampConfig()
+  const target = computeDailyTarget(day, rampConfig)
+  const today = utcDayStart()
+
+  const ispGroups: { group: IspGroup; volume: number }[] = [
+    { group: 'gmail', volume: target.gmail },
+    { group: 'outlook', volume: target.outlook },
+    { group: 'other', volume: target.other },
+  ]
+
+  await prisma.$transaction(
+    ispGroups.map(({ group, volume }) =>
+      prisma.warmupState.upsert({
+        where: { ipId_date_ispGroup: { ipId, date: today, ispGroup: group } },
+        create: { ipId, date: today, ispGroup: group, targetVolume: volume, status: 'planned' },
+        update: {},
+      }),
+    ),
+  )
+}
+
+/**
  * Computes a rolling-window health snapshot for one IP from the events
  * tables. Window defaults to 24h, matching IP_WARMUP_PLAN.md section 6
  * ("rolling 24h and rolling 7-day windows" - this covers the 24h check;
@@ -17,34 +47,46 @@ export async function computeHealthMetrics(
 ): Promise<HealthMetrics> {
   const since = new Date(Date.now() - windowHours * 60 * 60 * 1000)
 
-  const [sent, hardBounces, softBounces, spamtrapHits, complaints] = await Promise.all([
-    prisma.sendEvent.count({ where: { ipId, sentAt: { gte: since } } }),
-    prisma.bounceEvent.count({
-      where: { ipId, bounceType: 'hard', occurredAt: { gte: since } },
-    }),
-    prisma.bounceEvent.count({
-      where: { ipId, bounceType: { in: ['soft', 'deferral'] }, occurredAt: { gte: since } },
-    }),
-    prisma.bounceEvent.count({
-      where: { ipId, bounceType: 'spamtrap_suspected', occurredAt: { gte: since } },
-    }),
-    prisma.complaintEvent.count({ where: { ipId, occurredAt: { gte: since } } }),
-  ])
+  const ip = await prisma.ipPool.findUniqueOrThrow({ where: { id: ipId } })
+
+  const [sent, hardBounces, softBounces, spamtrapHits, complaints, blacklistCheck, sndsCheck, postmasterMetric] =
+    await Promise.all([
+      prisma.sendEvent.count({ where: { ipId, sentAt: { gte: since } } }),
+      prisma.bounceEvent.count({
+        where: { ipId, bounceType: 'hard', occurredAt: { gte: since } },
+      }),
+      prisma.bounceEvent.count({
+        where: { ipId, bounceType: { in: ['soft', 'deferral'] }, occurredAt: { gte: since } },
+      }),
+      prisma.bounceEvent.count({
+        where: { ipId, bounceType: 'spamtrap_suspected', occurredAt: { gte: since } },
+      }),
+      prisma.complaintEvent.count({ where: { ipId, occurredAt: { gte: since } } }),
+      prisma.dnsCheckRun.findFirst({
+        where: { target: ip.ipAddress, checkType: 'blacklist' },
+        orderBy: { checkedAt: 'desc' },
+      }),
+      prisma.sndsStatusCheck.findFirst({ where: { ipId }, orderBy: { checkedAt: 'desc' } }),
+      // Postmaster Tools data is per-domain, not per-IP - Phase 1 has a
+      // single sending domain, so the most recent reading across all
+      // configured domains is used as a stand-in for "this IP's" rate.
+      // Revisit with a real domain<->IP mapping once there's more than one.
+      prisma.postmasterMetric.findFirst({ orderBy: { checkedAt: 'desc' } }),
+    ])
 
   const denominator = Math.max(sent, 1)
 
-  // TODO(Phase 2): wire in real SNDS / Google Postmaster Tools / DNSBL /
-  // seed-placement lookups here. Defaulting to the healthiest case keeps
-  // the scheduler usable before those integrations exist, rather than
-  // blocking Phase 1 Day 1 on all of them.
   return {
     complaintRate: complaints / denominator,
     hardBounceRate: hardBounces / denominator,
     softBounceRate: softBounces / denominator,
     spamtrapHits,
-    blacklistHit: false,
-    snds: undefined,
-    gmailSpamRate: undefined,
+    blacklistHit: blacklistCheck?.status === 'fail',
+    snds: sndsCheck ? { status: sndsCheck.blocked ? 'red' : 'green' } : undefined,
+    gmailSpamRate: postmasterMetric?.spamRate ?? undefined,
+    // TODO: seed-mailbox inbox-placement polling is a separate, deferred
+    // spec (per explicit instruction) - stays stubbed healthy until that
+    // lands.
     seedSpamPlacement: false,
     seedSpamPlacementRepeated: false,
   }

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { prisma } from '../../lib/prisma'
+import { seedInitialWarmupState } from '../../jobs/ramp-scheduler'
 
 const createIpSchema = z.object({
   ipAddress: z.union([z.ipv4(), z.ipv6()], { message: 'Must be a valid IPv4/IPv6 address' }),
@@ -26,7 +27,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 409, statusMessage: 'This IP address is already in the pool' })
   }
 
-  return prisma.ipPool.create({
+  const ip = await prisma.ipPool.create({
     data: {
       ipAddress: parsed.data.ipAddress,
       hostname: parsed.data.hostname,
@@ -35,4 +36,10 @@ export default defineEventHandler(async (event) => {
       warmupDay: 1,
     },
   })
+
+  // So this IP can send starting today, not only once the scheduler's
+  // next daily run writes tomorrow's target (see seedInitialWarmupState).
+  await seedInitialWarmupState(ip.id, 1)
+
+  return ip
 })

@@ -2,7 +2,7 @@
  * Live SPF / DKIM / DMARC / PTR checks via Node's built-in DNS resolver.
  * No external dependency needed - IP_WARMUP_PLAN.md section 3/9.
  */
-import { resolveTxt, reverse } from 'node:dns/promises'
+import { resolveTxt, reverse, resolve4 } from 'node:dns/promises'
 
 export type CheckStatus = 'pass' | 'warn' | 'fail'
 
@@ -130,4 +130,37 @@ export async function checkPtr(ipAddress: string, expectedHostname: string): Pro
 function errMessage(err: unknown): string {
   if (err instanceof Error) return err.message
   return String(err)
+}
+
+/**
+ * Real-time DNSBL (blacklist) lookups - no external API/account needed,
+ * just DNS. A hit on any zone feeds the decision engine's `blacklistHit`
+ * signal (server/jobs/ramp-scheduler.ts's computeHealthMetrics) - an
+ * immediate-pause condition per IP_WARMUP_PLAN.md section 6, since being
+ * newly blacklisted while warming up is a stop-everything signal.
+ */
+const DNSBL_ZONES = ['zen.spamhaus.org', 'bl.spamcop.net', 'b.barracudacentral.org']
+
+function reverseIpv4(ip: string): string {
+  return ip.split('.').reverse().join('.')
+}
+
+export async function checkDnsbl(ipAddress: string): Promise<CheckResult> {
+  const reversed = reverseIpv4(ipAddress)
+  const hits: string[] = []
+
+  for (const zone of DNSBL_ZONES) {
+    try {
+      const records = await resolve4(`${reversed}.${zone}`)
+      if (records.length > 0) hits.push(zone)
+    } catch {
+      // ENOTFOUND/NXDOMAIN just means "not listed on this zone" - the
+      // expected, common case, not a real error.
+    }
+  }
+
+  if (hits.length > 0) {
+    return { status: 'fail', recordValue: hits.join(', '), detail: `Listed on: ${hits.join(', ')}` }
+  }
+  return { status: 'pass', recordValue: null, detail: `Not listed on ${DNSBL_ZONES.length} checked blocklists (${DNSBL_ZONES.join(', ')})` }
 }

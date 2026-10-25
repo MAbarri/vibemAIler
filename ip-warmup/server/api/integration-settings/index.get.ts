@@ -2,9 +2,15 @@ import { prisma } from '../../lib/prisma'
 
 /** Known settings the Settings page renders, even before any have been saved. */
 const KNOWN_KEYS = [
-  { key: 'google_postmaster_service_account', label: 'Google Postmaster Tools service account (JSON)', isSecret: true },
-  { key: 'microsoft_snds_api_key', label: 'Microsoft SNDS API key', isSecret: true },
   { key: 'powermta_accounting_log_path', label: 'PowerMTA accounting log path', isSecret: false },
+  // Google Postmaster Tools / Microsoft SNDS moved to a real OAuth connect
+  // flow (server/api/oauth/*, Settings page's "Connect" buttons) - neither
+  // API supports a simple pasted key/service-account JSON, confirmed
+  // against their own docs. See server/lib/oauth-tokens.ts.
+  { key: 'jmrp_imap_host', label: 'JMRP complaint mailbox - IMAP host', isSecret: false },
+  { key: 'jmrp_imap_port', label: 'JMRP complaint mailbox - IMAP port', isSecret: false },
+  { key: 'jmrp_imap_username', label: 'JMRP complaint mailbox - username', isSecret: false },
+  { key: 'jmrp_imap_password', label: 'JMRP complaint mailbox - password', isSecret: true },
 ] as const
 
 export default defineEventHandler(async () => {

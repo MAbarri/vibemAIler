@@ -1,5 +1,5 @@
 import { prisma } from '../../lib/prisma'
-import { checkSpf, checkDmarc, checkDkim, checkPtr, type CheckResult } from '../../lib/dns-checks'
+import { checkSpf, checkDmarc, checkDkim, checkPtr, checkDnsbl, type CheckResult } from '../../lib/dns-checks'
 
 /**
  * Runs SPF/DKIM/DMARC checks for every configured domain, and a PTR check
@@ -30,6 +30,9 @@ export default defineEventHandler(async () => {
   for (const ip of ips) {
     const ptr = await checkPtr(ip.ipAddress, ip.hostname)
     results.push({ target: ip.ipAddress, checkType: 'ptr', ...ptr })
+
+    const blacklist = await checkDnsbl(ip.ipAddress)
+    results.push({ target: ip.ipAddress, checkType: 'blacklist', ...blacklist })
   }
 
   if (results.length === 0) {
@@ -39,7 +42,7 @@ export default defineEventHandler(async () => {
   await prisma.dnsCheckRun.createMany({
     data: results.map((r) => ({
       target: r.target,
-      checkType: r.checkType as 'spf' | 'dkim' | 'dmarc' | 'ptr',
+      checkType: r.checkType as 'spf' | 'dkim' | 'dmarc' | 'ptr' | 'blacklist',
       status: r.status,
       recordValue: r.recordValue,
       detail: r.detail,
