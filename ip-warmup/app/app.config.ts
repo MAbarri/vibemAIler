@@ -2,6 +2,7 @@ export default defineAppConfig({
   ui: {
     card: {
       slots: {
+        root: 'shrink-0',
         header: 'px-4 py-2.5 sm:px-4',
         body: 'p-4 sm:p-4',
         footer: 'px-4 py-2.5 sm:px-4',
