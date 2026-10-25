@@ -11,7 +11,7 @@ export default defineEventHandler(async (event) => {
 
   const [ip, warmupStates, bounceEvents, complaintEvents, engineDecisions, metrics] =
     await Promise.all([
-      prisma.ipPool.findUnique({ where: { id } }),
+      prisma.ipPool.findUnique({ where: { id }, omit: { smtpPasswordEncrypted: true } }),
       prisma.warmupState.findMany({
         where: { ipId: id, date: { gte: since30d } },
         orderBy: { date: 'asc' },
@@ -38,5 +38,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 404, statusMessage: 'IP not found' })
   }
 
-  return { ip, warmupStates, bounceEvents, complaintEvents, engineDecisions, metrics }
+  const smtpConfigured = !!(ip.smtpHost && ip.smtpPort && ip.smtpUsername)
+
+  return { ip: { ...ip, smtpConfigured }, warmupStates, bounceEvents, complaintEvents, engineDecisions, metrics }
 })

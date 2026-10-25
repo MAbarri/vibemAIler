@@ -1,5 +1,6 @@
 import { prisma } from '../lib/prisma'
-import { computeDailyTarget, STEADY_STATE_CEILING } from '../lib/ramp-schedule'
+import { computeDailyTarget } from '../lib/ramp-schedule'
+import { loadRampConfig, type ResolvedRampConfig } from '../lib/ramp-settings'
 import { evaluateHealth, type HealthMetrics, type Action } from '../lib/decision-engine'
 import { utcDayStart, utcDayAfter } from '../lib/date'
 import type { IspGroup, IpStatus } from '@prisma/client'
@@ -58,8 +59,9 @@ export async function planNextDay(ipId: number) {
   const ip = await prisma.ipPool.findUniqueOrThrow({ where: { id: ipId } })
   const metrics = await computeHealthMetrics(ipId)
   const decision = evaluateHealth(metrics)
+  const rampConfig = await loadRampConfig()
 
-  const nextDay = resolveNextWarmupDay(ip.warmupDay, decision.action)
+  const nextDay = resolveNextWarmupDay(ip.warmupDay, decision.action, rampConfig)
 
   return applyDecision(ip.id, ip.warmupDay, ip.status, {
     action: decision.action,
@@ -67,6 +69,7 @@ export async function planNextDay(ipId: number) {
     nextDay,
     manual: false,
     metricsSnapshot: metrics,
+    rampConfig,
   })
 }
 
@@ -81,6 +84,7 @@ export type ManualAction = 'pause' | 'resume' | 'freeze' | 'force_advance' | 'ro
  */
 export async function applyManualAction(ipId: number, action: ManualAction) {
   const ip = await prisma.ipPool.findUniqueOrThrow({ where: { id: ipId } })
+  const rampConfig = await loadRampConfig()
 
   switch (action) {
     case 'pause':
@@ -90,6 +94,7 @@ export async function applyManualAction(ipId: number, action: ManualAction) {
         nextDay: ip.warmupDay,
         manual: true,
         forceStatus: 'paused',
+        rampConfig,
       })
     case 'resume':
       return applyDecision(ip.id, ip.warmupDay, ip.status, {
@@ -98,6 +103,7 @@ export async function applyManualAction(ipId: number, action: ManualAction) {
         nextDay: ip.warmupDay,
         manual: true,
         forceStatus: ip.warmupDay >= 28 ? 'steady_state' : 'warming',
+        rampConfig,
       })
     case 'freeze':
       return applyDecision(ip.id, ip.warmupDay, ip.status, {
@@ -105,6 +111,7 @@ export async function applyManualAction(ipId: number, action: ManualAction) {
         reasons: ['Manual override: frozen by operator'],
         nextDay: ip.warmupDay,
         manual: true,
+        rampConfig,
       })
     case 'force_advance':
       return applyDecision(ip.id, ip.warmupDay, ip.status, {
@@ -112,15 +119,17 @@ export async function applyManualAction(ipId: number, action: ManualAction) {
         reasons: ['Manual override: forced advance by operator, bypassing health checks'],
         nextDay: ip.warmupDay + 1,
         manual: true,
+        rampConfig,
       })
     case 'rollback_50': {
-      const currentTotal = computeDailyTarget(ip.warmupDay).total
-      const nextDay = findDayForTargetVolume(currentTotal * 0.5)
+      const currentTotal = computeDailyTarget(ip.warmupDay, rampConfig).total
+      const nextDay = findDayForTargetVolume(currentTotal * 0.5, rampConfig)
       return applyDecision(ip.id, ip.warmupDay, ip.status, {
         action: 'rollback_50',
         reasons: ['Manual override: rolled back 50% by operator'],
         nextDay,
         manual: true,
+        rampConfig,
       })
     }
   }
@@ -133,6 +142,7 @@ interface ApplyDecisionInput {
   manual: boolean
   metricsSnapshot?: HealthMetrics
   forceStatus?: IpStatus
+  rampConfig: ResolvedRampConfig
 }
 
 /**
@@ -146,7 +156,7 @@ async function applyDecision(
   currentStatus: IpStatus,
   input: ApplyDecisionInput,
 ) {
-  const target = computeDailyTarget(input.nextDay)
+  const target = computeDailyTarget(input.nextDay, input.rampConfig)
 
   const tomorrow = utcDayAfter(utcDayStart())
 
@@ -188,7 +198,7 @@ async function applyDecision(
   return { decision, nextDay: input.nextDay, target }
 }
 
-export function resolveNextWarmupDay(currentDay: number, action: Action): number {
+export function resolveNextWarmupDay(currentDay: number, action: Action, rampConfig: ResolvedRampConfig): number {
   switch (action) {
     case 'advance':
       return currentDay + 1
@@ -200,8 +210,8 @@ export function resolveNextWarmupDay(currentDay: number, action: Action): number
       // linear, so day/2 would not land anywhere near half the volume.
       // Find the day on the curve whose total is closest to that target
       // instead, so warmupDay stays the single source of truth for volume.
-      const currentTotal = computeDailyTarget(currentDay).total
-      return findDayForTargetVolume(currentTotal * 0.5)
+      const currentTotal = computeDailyTarget(currentDay, rampConfig).total
+      return findDayForTargetVolume(currentTotal * 0.5, rampConfig)
     }
     case 'pause':
       return currentDay // frozen in place until a human resumes it
@@ -214,13 +224,14 @@ export function resolveNextWarmupDay(currentDay: number, action: Action): number
  * rollback into a day index that keeps computeDailyTarget as the single
  * source of truth for "what does day N actually send".
  */
-function findDayForTargetVolume(targetVolume: number): number {
-  if (targetVolume >= STEADY_STATE_CEILING) return 28
+function findDayForTargetVolume(targetVolume: number, rampConfig: ResolvedRampConfig): number {
+  const lastAnchorDay = rampConfig.anchors[rampConfig.anchors.length - 1]?.day ?? 28
+  if (targetVolume >= rampConfig.ceiling) return lastAnchorDay
 
   let bestDay = 1
   let bestDiff = Infinity
-  for (let day = 1; day <= 28; day++) {
-    const diff = Math.abs(computeDailyTarget(day).total - targetVolume)
+  for (let day = 1; day <= lastAnchorDay; day++) {
+    const diff = Math.abs(computeDailyTarget(day, rampConfig).total - targetVolume)
     if (diff < bestDiff) {
       bestDiff = diff
       bestDay = day

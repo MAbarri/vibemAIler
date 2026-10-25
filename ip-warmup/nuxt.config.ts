@@ -7,6 +7,10 @@ export default defineNuxtConfig({
 
   runtimeConfig: {
     public: {
+      // This app's own public URL (warmup.amazonhomepicks.com in
+      // production) - used to build one-click unsubscribe links
+      // (server/lib/mailer.ts) and the PowerMTA log ingestion callback URL.
+      baseUrl: process.env.PUBLIC_BASE_URL || 'http://localhost:3000',
       // URL of the sibling vibemAIler app (cold-email sender platform), linked
       // to from the sidebar. See the top-level README for how the two apps
       // relate - they're independent processes, not a merged codebase.

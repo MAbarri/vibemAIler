@@ -3,6 +3,7 @@ import { prisma } from '../../lib/prisma'
 export default defineEventHandler(async () => {
   const ips = await prisma.ipPool.findMany({
     orderBy: { id: 'asc' },
+    omit: { smtpPasswordEncrypted: true },
     include: {
       warmupStates: {
         orderBy: { date: 'desc' },
@@ -15,5 +16,5 @@ export default defineEventHandler(async () => {
     },
   })
 
-  return ips
+  return ips.map((ip) => ({ ...ip, smtpConfigured: !!(ip.smtpHost && ip.smtpPort && ip.smtpUsername) }))
 })

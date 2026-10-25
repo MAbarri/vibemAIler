@@ -1,35 +1,41 @@
 /**
- * Parser for PowerMTA's accounting log (CSV, one record per delivery
- * attempt). Field names follow PowerMTA's default accounting config
- * (`type,timeLogged,orig,rcpt,dsnAction,dsnStatus,dsnDiag,dsnMta,srcMta,vmta,jobId,...`).
+ * Parser for PowerMTA's accounting log (CSV), matched against the ACTUAL
+ * field layout configured on the production box (server1,
+ * `/etc/pmta/parameters/pmta_accounting.conf`), not PowerMTA's generic
+ * documented default - verified by reading a real sample row from the
+ * live server. The config splits records across three directories by
+ * type rather than one combined file, but all three use the same
+ * `record-fields` list, so one header applies to all of them:
  *
- * This is deliberately built against the documented format so it can be
- * written/tested before a real PowerMTA instance exists (see
- * IP_WARMUP_PLAN.md section 2 / "what can start immediately"). Once PowerMTA
- * is actually running, re-validate field names against its live `config`
- * (the exact column set depends on the `accounting-fields-*` directives).
+ *   type,bounceCat,vmta,jobId,envId,dsnDiag
+ *
+ * Notably there's no per-record recipient address or dsnStatus/SMTP-code
+ * field in this config (that's fine - recipient/IP attribution happens
+ * via jobId -> send_events and vmta -> ip_pool instead, see
+ * server/lib/pmta-log-ingest.ts). `type` itself already carries the
+ * permanent-vs-transient distinction (this box's <acct-file> blocks are
+ * split into "Bounces" (type b, permanent) and "Deffered" (type t,
+ * transient) - there's no separate 4xx/5xx code to re-derive it from).
  */
 
 import type { BounceType } from '@prisma/client'
 
 export interface AccountingRecord {
   type: string
-  timeLogged: string
-  orig: string
-  rcpt: string
-  dsnAction: string
-  dsnStatus: string
-  dsnDiag: string
-  dsnMta: string
+  bounceCat: string
   vmta: string
   jobId: string
+  envId: string
+  dsnDiag: string
 }
 
 /** PowerMTA `type` codes we care about for warmup health. */
 const DELIVERY_TYPES = new Set(['d'])
-const BOUNCE_TYPES = new Set(['b', 'e']) // bounce, expired
-const DEFERRAL_TYPES = new Set(['t']) // temp-fail
-const COMPLAINT_TYPES = new Set(['f']) // feedback-loop (FBL) report
+const BOUNCE_TYPES = new Set(['b', 'e']) // bounce, expired - both permanent per this config's split
+const DEFERRAL_TYPES = new Set(['t']) // transient (temp-fail)
+const COMPLAINT_TYPES = new Set(['f']) // feedback-loop (FBL) report - not configured on this box
+// today (complaints arrive via Microsoft JMRP IMAP polling instead - see
+// server/lib/jmrp-poll.ts), kept here for forward compatibility.
 
 /**
  * Heuristic patterns for recognizing likely spamtrap hits from bounce
@@ -90,9 +96,9 @@ export function isSpamtrapSuspected(record: AccountingRecord): boolean {
 
 /**
  * Classify a bounce/deferral accounting record into the bounce_type enum
- * used by the decision engine (IP_WARMUP_PLAN.md section 8).
- * Returns null for records that aren't bounces/deferrals at all (e.g. a
- * successful delivery or an FBL complaint, which is handled separately).
+ * used by the decision engine. Returns null for records that aren't
+ * bounces/deferrals at all (e.g. a successful delivery or an FBL
+ * complaint, which is handled separately).
  */
 export function classifyBounceType(record: AccountingRecord): BounceType | null {
   if (DEFERRAL_TYPES.has(record.type)) {
@@ -102,11 +108,7 @@ export function classifyBounceType(record: AccountingRecord): BounceType | null 
     if (isSpamtrapSuspected(record)) {
       return 'spamtrap_suspected'
     }
-    // dsnStatus follows RFC 3463, e.g. "5.1.1" (hard) vs "4.x.x" (soft/temp).
-    const enhancedCodeClass = record.dsnStatus?.trim()?.[0]
-    if (enhancedCodeClass === '5') return 'hard'
-    if (enhancedCodeClass === '4') return 'soft'
-    return 'block'
+    return 'hard'
   }
   return null
 }

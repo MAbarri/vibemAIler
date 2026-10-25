@@ -87,6 +87,11 @@ enum DnsCheckStatus {
   fail
 }
 
+enum OAuthProvider {
+  google_postmaster
+  microsoft_snds
+}
+
 /// One row per physical sending IP
 model IpPool {
   id         Int      @id @default(autoincrement())
@@ -99,11 +104,25 @@ model IpPool {
   warmupDay  Int      @default(1) @map("warmup_day")
   createdAt  DateTime @default(now()) @map("created_at")
 
+  /// Real SMTP sending credentials for this IP's PowerMTA VirtualMTA
+  /// (server/lib/mailer.ts). Null until wired up - IPs can exist in the
+  /// pool (for ramp/DNS tracking) before real sending is configured.
+  smtpHost              String? @map("smtp_host")
+  smtpPort              Int?    @map("smtp_port")
+  smtpUsername          String? @map("smtp_username")
+  /// AES-256-GCM encrypted (server/lib/secrets.ts), never returned decrypted
+  smtpPasswordEncrypted String? @map("smtp_password_encrypted")
+  /// PowerMTA VirtualMTA name, e.g. "server1" - matches the `vmta` column in
+  /// its accounting log, used to attribute ingested bounce/delivery rows
+  /// back to this IP (server/lib/pmta-log-ingest.ts).
+  vmtaName              String? @map("vmta_name")
+
   warmupStates WarmupState[]
   sendEvents   SendEvent[]
   bounceEvents BounceEvent[]
   complaintEvents ComplaintEvent[]
   engineDecisions EngineDecision[]
+  sndsStatusChecks SndsStatusCheck[]
 
   @@map("ip_pool")
 }
@@ -138,17 +157,80 @@ model Campaign {
   subjectVariants String[] @default([]) @map("subject_variants")
   fromName  String         @map("from_name")
   fromEmail String         @map("from_email")
+  /// Real mailbox recipients can reply to (IP_WARMUP_PLAN.md "reply-to
+  /// working" requirement) - distinct from fromEmail, which is the SMTP
+  /// envelope/From identity.
+  replyTo   String?        @map("reply_to")
   bodyHtml  String         @map("body_html")
+  /// additional HTML bodies rotated alongside `bodyHtml`, same index as subjectVariants
+  bodyHtmlVariants String[] @default([]) @map("body_html_variants")
+  /// plain-text part, required for real sending (MIME_HTML_ONLY avoidance)
+  bodyText  String?        @map("body_text")
+  /// additional plain-text bodies rotated alongside `bodyText`
+  bodyTextVariants String[] @default([]) @map("body_text_variants")
   listUnsubscribeMailto String? @map("list_unsubscribe_mailto")
   listUnsubscribeUrl    String? @map("list_unsubscribe_url")
   /// sends to engagement_proxy tiers <= this value (1 = most engaged only, 3 = everyone)
   audienceTier Int           @default(1) @map("audience_tier")
+  /// which configurable recipient list this campaign sends to. Null = fall
+  /// back to the legacy engagement_proxy-only targeting.
+  recipientList   RecipientList? @relation(fields: [recipientListId], references: [id])
+  recipientListId Int?           @map("recipient_list_id")
   status       CampaignStatus @default(draft)
   createdAt DateTime @default(now()) @map("created_at")
 
   sendEvents SendEvent[]
 
   @@map("campaigns")
+}
+
+/// A configurable list of recipients to send a campaign to (distinct from
+/// engagement_proxy, which is tiering metadata layered on top).
+model RecipientList {
+  id         Int         @id @default(autoincrement())
+  name       String
+  createdAt  DateTime    @default(now()) @map("created_at")
+
+  recipients Recipient[]
+  campaigns  Campaign[]
+
+  @@map("recipient_lists")
+}
+
+model Recipient {
+  id              Int           @id @default(autoincrement())
+  recipientList   RecipientList @relation(fields: [recipientListId], references: [id], onDelete: Cascade)
+  recipientListId Int           @map("recipient_list_id")
+  email           String
+  firstName       String?       @map("first_name")
+  createdAt       DateTime      @default(now()) @map("created_at")
+
+  @@unique([recipientListId, email])
+  @@map("recipients")
+}
+
+/// Editable day -> total-volume curve, replacing the hardcoded anchors in
+/// ramp-schedule.ts's DEFAULT_RAMP_ANCHORS. Empty table = fall back to those
+/// defaults (see server/lib/ramp-schedule.ts's loadRampAnchors).
+model RampAnchor {
+  id          Int @id @default(autoincrement())
+  day         Int @unique
+  totalVolume Int @map("total_volume")
+
+  @@map("ramp_anchors")
+}
+
+/// Singleton (id always 1) - the steady-state ceiling and ISP split applied
+/// on top of the RampAnchor curve. User-configurable via Settings.
+model RampSettings {
+  id            Int      @id @default(1)
+  ceilingVolume Int      @default(100000) @map("ceiling_volume")
+  gmailSplit    Float    @default(0.4) @map("gmail_split")
+  outlookSplit  Float    @default(0.4) @map("outlook_split")
+  otherSplit    Float    @default(0.2) @map("other_split")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@map("ramp_settings")
 }
 
 /// Every send attempt, for volume accounting and joins to bounce/engagement
@@ -162,6 +244,14 @@ model SendEvent {
   ispGroup   IspGroup @map("isp_group")
   sentAt     DateTime @default(now()) @map("sent_at")
   messageId  String?  @unique @map("message_id")
+  /// Random id generated client-side before sending and passed to PowerMTA
+  /// as the X-Job header (server/lib/mailer.ts) - lets the bounce/delivery
+  /// ingestion endpoint correlate an accounting-log row back to this send
+  /// without needing the DB id to exist before the SMTP transaction completes.
+  jobId      String?  @unique @map("job_id")
+  /// Set once a matching 'delivered' record is ingested from PowerMTA's
+  /// accounting log, correlated by jobId above.
+  deliveredAt DateTime? @map("delivered_at")
 
   bounceEvents      BounceEvent[]
   complaintEvents   ComplaintEvent[]
@@ -180,6 +270,12 @@ model BounceEvent {
   bounceType  BounceType @map("bounce_type")
   smtpCode    String?    @map("smtp_code")
   reason      String?
+  /// raw PowerMTA `vmta` field from the ingested row, kept for debugging
+  /// even though it's already resolved to ipId above
+  vmta        String?
+  /// hash of the raw ingested CSV line, so the push-based shipper
+  /// (scripts/pmta-log-shipper.sh) can retry safely without double-counting
+  rawHash     String?    @unique @map("raw_hash")
   occurredAt  DateTime   @default(now()) @map("occurred_at")
 
   @@map("bounce_events")
@@ -192,6 +288,9 @@ model ComplaintEvent {
   ip          IpPool          @relation(fields: [ipId], references: [id])
   ipId        Int             @map("ip_id")
   source      ComplaintSource
+  /// raw ARF report body (JMRP), kept for debugging
+  raw         Json?
+  rawHash     String?         @unique @map("raw_hash")
   occurredAt  DateTime        @default(now()) @map("occurred_at")
 
   @@map("complaint_events")
@@ -317,4 +416,51 @@ model IntegrationSetting {
   updatedAt      DateTime @updatedAt @map("updated_at")
 
   @@map("integration_settings")
+}
+
+/// OAuth 2.0 tokens for Google Postmaster Tools / Microsoft SNDS (both are
+/// user-consent-only APIs, no service-account mode - see Settings page's
+/// "Connect" flow, server/api/oauth/*). One row per provider.
+model OAuthToken {
+  id                    Int           @id @default(autoincrement())
+  provider              OAuthProvider @unique
+  clientId              String?       @map("client_id")
+  encryptedClientSecret String?       @map("encrypted_client_secret")
+  encryptedAccessToken  String?       @map("encrypted_access_token")
+  encryptedRefreshToken String?       @map("encrypted_refresh_token")
+  scope                 String?
+  expiresAt             DateTime?     @map("expires_at")
+  updatedAt             DateTime      @updatedAt @map("updated_at")
+
+  @@map("oauth_tokens")
+}
+
+/// Google Postmaster Tools daily metrics snapshot (one row per domain/day),
+/// polled via OAuthToken's stored refresh token.
+model PostmasterMetric {
+  id               Int      @id @default(autoincrement())
+  domain           String
+  date             DateTime @db.Date
+  spamRate         Float?   @map("spam_rate")
+  domainReputation String?  @map("domain_reputation")
+  ipReputation     String?  @map("ip_reputation")
+  raw              Json?
+  checkedAt        DateTime @default(now()) @map("checked_at")
+
+  @@unique([domain, date])
+  @@map("postmaster_metrics")
+}
+
+/// Microsoft SNDS IP status snapshot, polled via OAuthToken's stored
+/// refresh token.
+model SndsStatusCheck {
+  id        Int      @id @default(autoincrement())
+  ip        IpPool   @relation(fields: [ipId], references: [id])
+  ipId      Int      @map("ip_id")
+  blocked   Boolean
+  reason    String?
+  checkedAt DateTime @default(now()) @map("checked_at")
+
+  @@index([ipId, checkedAt])
+  @@map("snds_status_checks")
 }
