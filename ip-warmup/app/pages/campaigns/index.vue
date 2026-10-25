@@ -9,7 +9,9 @@ interface Campaign {
   subject: string
   fromName: string
   fromEmail: string
+  replyTo: string | null
   audienceTier: number
+  recipientListId: number | null
   status: 'draft' | 'active' | 'archived'
   _count: { sendEvents: number }
 }
@@ -20,6 +22,12 @@ interface AudienceStats {
   suppressed: number
 }
 
+interface RecipientList {
+  id: number
+  name: string
+  _count: { recipients: number }
+}
+
 const UButton = resolveComponent('UButton')
 const UBadge = resolveComponent('UBadge')
 
@@ -27,6 +35,7 @@ const toast = useToast()
 
 const { data: campaigns, refresh: refreshCampaigns, pending } = await useFetch<Campaign[]>('/api/campaigns')
 const { data: audience, refresh: refreshAudience } = await useFetch<AudienceStats>('/api/audience/stats')
+const { data: recipientLists } = await useFetch<RecipientList[]>('/api/recipient-lists')
 
 const statusColor: Record<string, 'neutral' | 'success' | 'warning'> = {
   draft: 'neutral',
@@ -34,21 +43,28 @@ const statusColor: Record<string, 'neutral' | 'success' | 'warning'> = {
   archived: 'warning',
 }
 
+const recipientListName = (id: number | null) => recipientLists.value?.find((l) => l.id === id)?.name ?? null
+
 const sendingId = ref<number | null>(null)
 async function sendBatch(id: number) {
   sendingId.value = id
   try {
-    const res = await $fetch<{ sent: number; skippedNoQuota: number; skippedNoAudience: boolean }>(
+    const res = await $fetch<{ sent: number; failed: number; skippedNoQuota: number; skippedNoAudience: boolean; skippedNoSendableIp: boolean }>(
       `/api/campaigns/${id}/send-batch`,
       { method: 'POST' },
     )
     if (res.skippedNoAudience) {
-      toast.add({ title: 'No audience imported yet', description: 'Import audience data below first.', color: 'warning' })
+      toast.add({ title: 'No recipients yet', description: 'Attach a recipient list, or import audience data below.', color: 'warning' })
+    } else if (res.skippedNoSendableIp) {
+      toast.add({ title: 'No sendable IP', description: 'Set SMTP credentials on an active IP first (IP Pool detail page).', color: 'warning' })
     } else {
       toast.add({
-        title: `Sent ${res.sent} test emails`,
-        description: res.skippedNoQuota > 0 ? `${res.skippedNoQuota} skipped - no remaining IP quota today` : undefined,
-        color: 'success',
+        title: `Sent ${res.sent} real emails via PowerMTA`,
+        description: [
+          res.failed > 0 ? `${res.failed} failed (SMTP rejected)` : null,
+          res.skippedNoQuota > 0 ? `${res.skippedNoQuota} skipped - no remaining IP quota today` : null,
+        ].filter(Boolean).join(' · ') || undefined,
+        color: res.sent > 0 ? 'success' : 'warning',
       })
     }
     await refreshCampaigns()
@@ -63,7 +79,12 @@ const columns: TableColumn<Campaign>[] = [
   { accessorKey: 'name', header: 'Name' },
   { accessorKey: 'subject', header: 'Subject' },
   { accessorKey: 'fromEmail', header: 'From' },
-  { accessorKey: 'audienceTier', header: 'Audience', cell: ({ row }) => `Tier <= ${row.original.audienceTier}` },
+  {
+    id: 'audience',
+    header: 'Audience',
+    cell: ({ row }) =>
+      recipientListName(row.original.recipientListId) ?? `Engagement tier <= ${row.original.audienceTier}`,
+  },
   {
     accessorKey: 'status',
     header: 'Status',
@@ -76,9 +97,9 @@ const columns: TableColumn<Campaign>[] = [
     meta: { class: { td: 'text-right' } },
     cell: ({ row }) =>
       h(UButton, {
-        label: 'Send test batch',
+        label: 'Send now',
         size: 'xs',
-        color: 'neutral',
+        color: 'primary',
         variant: 'outline',
         loading: sendingId.value === row.original.id,
         onClick: () => sendBatch(row.original.id),
@@ -93,10 +114,14 @@ const adding = ref(false)
 const schema = z.object({
   name: z.string().min(1, 'Required'),
   subject: z.string().min(1, 'Required'),
+  subjectVariantsRaw: z.string().optional(),
   fromName: z.string().min(1, 'Required'),
   fromEmail: z.string().email(),
+  replyTo: z.string().email().optional().or(z.literal('')),
   bodyHtml: z.string().min(1, 'Required'),
+  bodyText: z.string().optional(),
   audienceTier: z.coerce.number().int().min(1).max(3),
+  recipientListId: z.coerce.number().int().optional().nullable(),
   listUnsubscribeMailto: z.string().optional(),
 })
 type Schema = z.output<typeof schema>
@@ -104,20 +129,33 @@ type Schema = z.output<typeof schema>
 const state = reactive<Partial<Schema>>({
   name: '',
   subject: '',
+  subjectVariantsRaw: '',
   fromName: '',
   fromEmail: '',
+  replyTo: '',
   bodyHtml: '',
+  bodyText: '',
   audienceTier: 1,
+  recipientListId: null,
   listUnsubscribeMailto: '',
 })
+
+function resetState() {
+  Object.assign(state, {
+    name: '', subject: '', subjectVariantsRaw: '', fromName: '', fromEmail: '', replyTo: '',
+    bodyHtml: '', bodyText: '', audienceTier: 1, recipientListId: null, listUnsubscribeMailto: '',
+  })
+}
 
 async function onSubmit(event: FormSubmitEvent<Schema>) {
   adding.value = true
   try {
-    await $fetch('/api/campaigns', { method: 'POST', body: event.data })
+    const { subjectVariantsRaw, ...rest } = event.data
+    const subjectVariants = (subjectVariantsRaw || '').split('\n').map((s) => s.trim()).filter(Boolean)
+    await $fetch('/api/campaigns', { method: 'POST', body: { ...rest, subjectVariants } })
     toast.add({ title: 'Campaign created', color: 'success' })
     addOpen.value = false
-    Object.assign(state, { name: '', subject: '', fromName: '', fromEmail: '', bodyHtml: '', audienceTier: 1, listUnsubscribeMailto: '' })
+    resetState()
     await refreshCampaigns()
   } catch (err: any) {
     toast.add({ title: 'Failed to create campaign', description: err?.data?.statusMessage ?? String(err), color: 'error' })
@@ -126,7 +164,7 @@ async function onSubmit(event: FormSubmitEvent<Schema>) {
   }
 }
 
-// --- Import audience modal ---
+// --- Import audience modal (legacy engagement-proxy tiering, still supported as a fallback) ---
 const importOpen = ref(false)
 const importing = ref(false)
 const csvText = ref('')
@@ -168,7 +206,7 @@ function tierCount(tier: number) {
     <template #body>
       <UCard>
         <template #header>
-          <h3 class="text-sm font-semibold">Audience (engagement proxy)</h3>
+          <h3 class="text-sm font-semibold">Engagement-proxy audience (legacy fallback)</h3>
         </template>
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div>
@@ -189,7 +227,9 @@ function tierCount(tier: number) {
           </div>
         </div>
         <p class="text-xs text-muted mt-3">
-          {{ audience?.suppressed ?? 0 }} addresses on the suppression list (hard bounces/complaints/unsubscribes) are always excluded.
+          {{ audience?.suppressed ?? 0 }} addresses on the suppression list (hard bounces/complaints/unsubscribes) are
+          always excluded, regardless of which audience source a campaign uses. For a real, directly-configurable
+          recipient list instead of this tiering proxy, use <strong>Recipient Lists</strong> in the sidebar.
         </p>
       </UCard>
 
@@ -199,11 +239,12 @@ function tierCount(tier: number) {
         </template>
         <UTable :data="campaigns ?? []" :columns="columns" :loading="pending" class="flex-1" />
         <p v-if="campaigns?.length" class="text-xs text-muted mt-2">
-          "Send test batch" simulates dispatch against today's remaining IP/ISP quota - no real email is sent (PowerMTA isn't connected yet).
+          "Send now" dispatches real email through PowerMTA, respecting each IP's remaining per-ISP quota for today -
+          running it again later (or waiting for the automatic periodic job) picks up wherever it left off.
         </p>
       </UCard>
 
-      <UModal v-model:open="addOpen" title="New campaign" :ui="{ content: 'max-w-xl' }">
+      <UModal v-model:open="addOpen" title="New campaign" :ui="{ content: 'max-w-2xl' }">
         <template #body>
           <UForm :schema="schema" :state="state" class="space-y-4" @submit="onSubmit">
             <UFormField label="Name" name="name" required>
@@ -211,6 +252,9 @@ function tierCount(tier: number) {
             </UFormField>
             <UFormField label="Subject" name="subject" required>
               <UInput v-model="state.subject" class="w-full" />
+            </UFormField>
+            <UFormField label="Additional subject variants" name="subjectVariantsRaw" description="One per line - rotated round-robin alongside the primary subject above">
+              <UTextarea v-model="state.subjectVariantsRaw" :rows="2" class="w-full" />
             </UFormField>
             <div class="grid grid-cols-2 gap-4">
               <UFormField label="From name" name="fromName" required>
@@ -220,10 +264,24 @@ function tierCount(tier: number) {
                 <UInput v-model="state.fromEmail" class="w-full" />
               </UFormField>
             </div>
-            <UFormField label="Body (HTML)" name="bodyHtml" required>
-              <UTextarea v-model="state.bodyHtml" :rows="5" class="w-full" />
+            <UFormField label="Reply-To" name="replyTo" description="A real, monitored mailbox - decoupled from the SMTP login">
+              <UInput v-model="state.replyTo" placeholder="offers@marketing.amazonhomepicks.com" class="w-full" />
             </UFormField>
-            <UFormField label="Audience" name="audienceTier" description="Sends to this engagement tier and more engaged ones">
+            <UFormField label="Body (HTML)" name="bodyHtml" required>
+              <UTextarea v-model="state.bodyHtml" :rows="5" class="w-full" placeholder="Supports {{first_name}} and {{email}} placeholders" />
+            </UFormField>
+            <UFormField label="Body (plain text)" name="bodyText" description="Required for a healthy deliverability score (avoids the image/HTML-only spam signal)">
+              <UTextarea v-model="state.bodyText" :rows="3" class="w-full" />
+            </UFormField>
+            <UFormField label="Recipient list" name="recipientListId" description="Pick a configured list, or leave unset to fall back to engagement-tier targeting">
+              <USelect
+                v-model="state.recipientListId"
+                :items="[{ label: 'None - use engagement tier below', value: null }, ...(recipientLists ?? []).map((l) => ({ label: `${l.name} (${l._count.recipients})`, value: l.id }))]"
+                value-key="value"
+                class="w-full"
+              />
+            </UFormField>
+            <UFormField v-if="!state.recipientListId" label="Audience tier" name="audienceTier" description="Sends to this tier and more engaged ones">
               <USelect
                 v-model="state.audienceTier"
                 :items="[{ label: 'Tier 1 only (most engaged)', value: 1 }, { label: 'Tier 1-2', value: 2 }, { label: 'Tier 1-3 (everyone)', value: 3 }]"
@@ -231,8 +289,8 @@ function tierCount(tier: number) {
                 class="w-full"
               />
             </UFormField>
-            <UFormField label="List-Unsubscribe mailto" name="listUnsubscribeMailto" description="Required by Gmail/Yahoo for bulk senders">
-              <UInput v-model="state.listUnsubscribeMailto" placeholder="unsubscribe@clientdomain.com" class="w-full" />
+            <UFormField label="List-Unsubscribe mailto" name="listUnsubscribeMailto" description="Required by Gmail/Yahoo for bulk senders - combined with a real one-click unsubscribe link automatically">
+              <UInput v-model="state.listUnsubscribeMailto" placeholder="unsubscribe@amazonhomepicks.com" class="w-full" />
             </UFormField>
             <div class="flex justify-end gap-2">
               <UButton color="neutral" variant="outline" label="Cancel" @click="addOpen = false" />

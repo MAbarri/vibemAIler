@@ -55,6 +55,11 @@ interface DetailResponse {
     status: string
     warmupDay: number
     createdAt: string
+    smtpHost: string | null
+    smtpPort: number | null
+    smtpUsername: string | null
+    vmtaName: string | null
+    smtpConfigured: boolean
   }
   warmupStates: WarmupState[]
   bounceEvents: BounceEvent[]
@@ -76,6 +81,43 @@ const { data, pending, refresh } = await useFetch<DetailResponse>(`/api/ip-pool/
 
 const toast = useToast()
 const actionLoading = ref<string | null>(null)
+
+// --- SMTP credentials form ---
+const smtpHost = ref('')
+const smtpPort = ref<number | null>(2525)
+const smtpUsername = ref('')
+const smtpPassword = ref('')
+const vmtaName = ref('')
+const savingSmtp = ref(false)
+
+watchEffect(() => {
+  if (!data.value) return
+  smtpHost.value = data.value.ip.smtpHost ?? ''
+  smtpPort.value = data.value.ip.smtpPort ?? 2525
+  smtpUsername.value = data.value.ip.smtpUsername ?? ''
+  vmtaName.value = data.value.ip.vmtaName ?? ''
+})
+
+async function saveSmtpCredentials() {
+  savingSmtp.value = true
+  try {
+    const body: Record<string, unknown> = {
+      smtpHost: smtpHost.value,
+      smtpPort: smtpPort.value,
+      smtpUsername: smtpUsername.value,
+      vmtaName: vmtaName.value,
+    }
+    if (smtpPassword.value) body.smtpPassword = smtpPassword.value
+    await $fetch(`/api/ip-pool/${id}`, { method: 'PATCH', body })
+    toast.add({ title: 'SMTP credentials saved', color: 'success' })
+    smtpPassword.value = ''
+    await refresh()
+  } catch (err: any) {
+    toast.add({ title: 'Failed to save', description: err?.data?.statusMessage ?? String(err), color: 'error' })
+  } finally {
+    savingSmtp.value = false
+  }
+}
 
 async function runAction(action: string) {
   actionLoading.value = action
@@ -153,7 +195,38 @@ const actionColor: Record<string, 'success' | 'warning' | 'error' | 'neutral'> =
           <UBadge variant="subtle" color="neutral" size="sm">Cohort {{ data.ip.cohort }}</UBadge>
           <UBadge variant="subtle" color="neutral" size="sm">Day {{ data.ip.warmupDay }}</UBadge>
           <UBadge variant="subtle" size="sm" :color="data.ip.status === 'paused' ? 'error' : 'success'">{{ data.ip.status }}</UBadge>
+          <UBadge variant="subtle" size="sm" :color="data.ip.smtpConfigured ? 'success' : 'warning'">
+            {{ data.ip.smtpConfigured ? 'SMTP configured' : 'SMTP not configured' }}
+          </UBadge>
         </div>
+
+        <UCard>
+          <template #header><h3 class="text-sm font-semibold">PowerMTA SMTP credentials</h3></template>
+          <p class="text-xs text-muted mb-3">
+            The real SMTP login this IP's VirtualMTA sends through (server/lib/mailer.ts) - without these set, this IP
+            is skipped by campaign dispatch even if it has remaining quota.
+          </p>
+          <div class="grid grid-cols-2 gap-3">
+            <UFormField label="SMTP host">
+              <UInput v-model="smtpHost" placeholder="80.87.206.93" class="w-full" />
+            </UFormField>
+            <UFormField label="SMTP port">
+              <UInputNumber v-model="smtpPort" :min="1" :max="65535" class="w-full" />
+            </UFormField>
+            <UFormField label="SMTP username">
+              <UInput v-model="smtpUsername" placeholder="ipwarmup-server1" class="w-full" />
+            </UFormField>
+            <UFormField label="SMTP password" description="Leave blank to keep the current password">
+              <UInput v-model="smtpPassword" type="password" class="w-full" />
+            </UFormField>
+            <UFormField label="VirtualMTA name" description="Must match PowerMTA's vmta name exactly - used to attribute ingested bounce/delivery log rows back to this IP" class="col-span-2">
+              <UInput v-model="vmtaName" placeholder="server1" class="w-full" />
+            </UFormField>
+          </div>
+          <div class="flex justify-end mt-3">
+            <UButton label="Save credentials" :loading="savingSmtp" @click="saveSmtpCredentials" />
+          </div>
+        </UCard>
 
         <div class="flex flex-wrap items-center gap-1.5">
           <UButton size="xs" color="neutral" variant="outline" label="Plan next day" :loading="actionLoading === 'plan-next-day'" @click="planNextDayNow" />

@@ -20,92 +20,145 @@ PowerMTA/seed accounts exist) the feedback ingestion that drives both.
 
 ## What's here so far
 
+- **`server/lib/mailer.ts`** - real SMTP sending against each IP's PowerMTA
+  VirtualMTA (nodemailer), RFC 8058 one-click `List-Unsubscribe`/
+  `List-Unsubscribe-Post` headers with a stateless signed per-recipient
+  token, subject/HTML/text variant rotation, `{{first_name}}`/`{{email}}`
+  personalization.
+- **`server/jobs/campaign-dispatch.ts`** - real dispatch, not a simulation:
+  for each eligible recipient, picks whichever active+sendable IP has the
+  most remaining per-ISP quota for today and sends through PowerMTA; only
+  records `send_events`/consumes quota on a successful SMTP accept.
+- **`server/lib/ramp-settings.ts`** - the ramp curve (anchors + ISP split +
+  ceiling) is DB-backed and user-editable (Settings page), falling back to
+  `ramp-schedule.ts`'s plan defaults when unconfigured.
+- **`server/lib/pmta-log-ingest.ts`** + **`server/api/ingest/pmta-log.post.ts`**
+  + **`scripts/pmta-log-shipper.sh`** - real bounce/delivery ingestion: a
+  small script run via cron **on the PMTA box itself** tails the
+  accounting directories and pushes new lines to this app's ingestion
+  endpoint (push, not pull - the two are different machines), which
+  attributes rows by `vmta` and correlates by a `jobId` set at send time.
+- **`server/lib/dns-checks.ts`**'s `checkDnsbl` - real-time DNSBL
+  (blacklist) lookups (Spamhaus ZEN/SpamCop/Barracuda), feeding the
+  decision engine's `blacklistHit` signal.
+- **`server/lib/oauth-tokens.ts`** + **`google-postmaster.ts`** +
+  **`microsoft-snds.ts`** + **`server/api/oauth/[provider]/*`** - real OAuth
+  2.0 connect flow for Google Postmaster Tools and Microsoft SNDS
+  (confirmed against their own docs: neither supports a service-account/
+  API-key mode), encrypted token storage with auto-refresh.
+- **`server/lib/jmrp-poll.ts`** - IMAP poller for Microsoft JMRP complaint
+  reports (ARF format), correlated via the `X-Job` header where the
+  complaining provider preserves it.
+- **`server/lib/worker.ts`** + **`server/plugins/start-workers.ts`** - BullMQ
+  workers + repeatable jobs (ramp-scheduler daily, campaign-dispatch every
+  10 min, reputation-poll hourly), started in the same process as the HTTP
+  server - no separate worker process to deploy.
+- **`server/api/recipient-lists/*`** - real, directly-configurable
+  recipient lists (email + optional first name), as an alternative to the
+  engagement-proxy tiering.
 - **`prisma/schema.prisma`** - the full data model from plan section 8, plus
   an `engine_decisions` audit table (every automatic or manual ramp decision,
-  with reasons, so the dashboard's alerts feed has real history).
+  with reasons, so the dashboard's alerts feed has real history), and
+  everything added for the above (`RecipientList`/`Recipient`,
+  `RampAnchor`/`RampSettings`, `OAuthToken`/`PostmasterMetric`/
+  `SndsStatusCheck`, SMTP credential fields on `IpPool`, variant/reply-to
+  fields on `Campaign`).
 - **`server/lib/ramp-schedule.ts`** - the per-IP ramp curve from plan section 4,
   anchored exactly at the plan's named checkpoints (day 1/7/14/21/28, then a
   flat 100k/day ceiling), interpolated geometrically in between.
 - **`server/lib/decision-engine.ts`** - the threshold table from plan section 6
   (complaint rate, bounce rates, blacklist/SNDS/spamtrap/seed-placement
   signals), returning `advance | freeze | rollback_50 | pause`.
-- **`server/lib/powermta-log.ts`** - parser for PowerMTA's accounting log
-  format, written against the documented field layout so it can be tested
-  before a real PowerMTA instance is reachable.
+- **`server/lib/powermta-log.ts`** - parser for PowerMTA's accounting log,
+  matched against the REAL field layout confirmed on the production box
+  (`type,bounceCat,vmta,jobId,envId,dsnDiag`), not PowerMTA's generic
+  documented default.
 - **`server/jobs/ramp-scheduler.ts`** - the automatic scheduler (reads health
   metrics -> decision engine -> writes `warmup_state`) *and* the manual
   override path (`applyManualAction`: pause/resume/freeze/force-advance/
   rollback) - both go through the same audit-logged write path.
+  `computeHealthMetrics` reads real blacklist/SNDS/Postmaster signals now,
+  not hardcoded "always healthy" stubs (seed-placement is still stubbed -
+  separate spec, not in scope for this pass).
 - **`server/api/ip-pool/*`** - list, create, detail (with 30-day history for
-  charts), edit, retire, manual actions, and "run scheduler now".
+  charts), edit (including SMTP credentials + VirtualMTA name), retire,
+  manual actions, and "run scheduler now".
 - **`server/api/dashboard/summary.get.ts`** - aggregate totals, status
   breakdown, progress toward 1M/day, and a cross-IP alerts feed.
 - **A real Nuxt UI application**, not a placeholder page:
   - Dashboard-style layout (`app/layouts/default.vue`) with a proper sidebar
-    nav across Dashboard / IP Pool / DNS Health / Campaigns / Settings.
+    nav across Dashboard / IP Pool / DNS Health / Campaigns / Recipient
+    Lists / Settings.
   - **Dashboard** (`app/pages/index.vue`): aggregate stat cards, progress bar
     toward the 1M/day goal, and a live alerts/decisions feed.
   - **IP Pool** (`app/pages/ip-pool/index.vue`): real data table, "Add IP"
-    form (validated client- and server-side with Zod), status badges.
-  - **IP detail** (`app/pages/ip-pool/[id].vue`): manual control buttons
-    (Pause/Resume/Freeze/Force advance/Rollback 50%/run scheduler now), a
-    target-vs-sent volume chart (Chart.js), current health metrics, full
-    decision history, and recent bounce events.
+    form (validated client- and server-side with Zod), status badges,
+    "Sending" status badge.
+  - **IP detail** (`app/pages/ip-pool/[id].vue`): PowerMTA SMTP credentials
+    form (host/port/username/password/VirtualMTA name, password encrypted
+    at rest), manual control buttons (Pause/Resume/Freeze/Force advance/
+    Rollback 50%/run scheduler now), a target-vs-sent volume chart
+    (Chart.js), current health metrics, full decision history, and recent
+    bounce events.
   - **DNS Health** (`app/pages/dns-health/index.vue`): real, live SPF/DKIM/
-    DMARC checks (via Node's built-in `dns/promises`, no external API) for
-    configured domains, plus a PTR/rDNS check for every active IP, a
-    pass/warn/fail summary, and full check history. Verified against real
+    DMARC/blacklist checks (via Node's built-in `dns/promises`, no external
+    API) for configured domains, plus a PTR/rDNS check for every active IP,
+    a pass/warn/fail summary, and full check history. Verified against real
     DNS (google.com's actual SPF/DMARC records, and correctly caught that a
     real DKIM selector had been revoked).
   - **Campaigns** (`app/pages/campaigns/index.vue`): create campaigns
-    (subject, from name/email, body, `List-Unsubscribe` config, audience
-    tier), import audience data from pasted CSV (`email,YYYY-MM-DD` of last
-    in-app activity - the engagement proxy from plan section 5, tiered
-    1/2/3 by recency), and a **"Send test batch"** action that simulates
-    dispatch: it respects each active IP's real remaining per-ISP quota for
-    the day, classifies recipients to gmail/outlook/other by domain,
-    excludes the suppression list, and writes real `send_events` +
-    increments `warmup_state.sentVolume` - no real email is sent (no
-    PowerMTA yet), but every other part of the pipeline is exercised for
-    real, including feeding the IP detail page's volume chart.
-  - **Settings** (`app/pages/settings/index.vue`): seed account CRUD
-    (Gmail Workspace/Outlook), and integration credentials (Google
-    Postmaster Tools service account, Microsoft SNDS API key, PowerMTA log
-    path) with AES-256-GCM encryption at rest (`server/lib/secrets.ts`) -
-    secrets are write-only from the browser's perspective, never echoed
-    back decrypted.
+    (subject + rotating variants, from name/email, reply-to, HTML + plain
+    text body, `List-Unsubscribe` config, a configurable recipient list or
+    the legacy engagement-tier targeting), import audience data from pasted
+    CSV (`email,YYYY-MM-DD` of last in-app activity), and a **"Send now"**
+    action that dispatches real email through PowerMTA, respecting each
+    IP's remaining per-ISP quota for the day.
+  - **Recipient Lists** (`app/pages/recipient-lists/index.vue`): create/
+    upload/delete real recipient lists (`email,first_name` CSV).
+  - **Settings** (`app/pages/settings/index.vue`): a ramp-curve editor
+    (anchors + ISP split + ceiling), Google Postmaster Tools/Microsoft SNDS
+    OAuth "Connect" flow, JMRP IMAP mailbox settings, seed account CRUD,
+    and the PowerMTA accounting log path - secrets are AES-256-GCM
+    encrypted at rest (`server/lib/secrets.ts`), write-only from the
+    browser's perspective, never echoed back decrypted.
 - **`docker-compose.yml`** - local Postgres + Redis for development.
 
-Everything above has been run end-to-end against a real (dockerized) Postgres
-and a real Nuxt dev server - including the full loop of importing an
-audience CSV, creating a campaign, dispatching a test batch, and watching
-the IP's real quota/sent-volume and the dashboard update in response - not
-just unit tests. Along the way this caught and fixed two real bugs: an SSR
-hydration mismatch from locale-dependent date formatting (was causing the
-UI to visibly glitch/overlap), and a UTC-vs-local-time day-boundary bug that
-made campaign dispatch report false "no quota" results.
+Everything above has been run end-to-end against both a real (dockerized)
+Postgres/Redis and the real production PowerMTA box: created an IP with its
+real SMTP credentials, created a campaign + recipient list, dispatched a
+real send through PowerMTA (a real `messageId` came back), and confirmed
+the one-click unsubscribe endpoint correctly suppresses the recipient -
+not just unit tests. Along the way this also caught and fixed a real
+cold-start bug: a freshly-added IP had zero quota for "today" (the
+scheduler only ever wrote *tomorrow's* target), so day 1 couldn't send
+anything until a day boundary passed - `server/api/ip-pool/index.post.ts`
+now seeds today's `warmup_state` immediately on IP creation. Earlier
+sessions also caught and fixed an SSR hydration mismatch from
+locale-dependent date formatting, and a UTC-vs-local-time day-boundary bug.
 
 ## Not built yet (intentionally deferred)
 
-- Real feedback ingestion: Google Postmaster Tools, Microsoft SNDS/JMRP,
-  DNSBL lookups, and seed-mailbox polling are stubbed as healthy defaults in
-  `computeHealthMetrics` - these need real credentials entered in Settings
-  and actual API/IMAP integration code, which doesn't exist yet.
-- The actual PowerMTA accounting log tailer/ingestion worker (the parser
-  exists, the thing that watches the log file and calls it doesn't yet) and
-  real email transmission - campaign "sending" is a simulated pipeline
-  exercise until PowerMTA exists (Step 1 of the plan, client's VPS).
+- Seed-mailbox inbox-placement polling (Gmail/Outlook) - explicitly a
+  separate, later spec, not part of this pass. `computeHealthMetrics`
+  still stubs this signal as healthy.
 - Scheduling DNS checks automatically (currently manual-trigger only, by
-  design for this pass - see IP_WARMUP_PLAN.md discussion).
-- BullMQ repeatable-job wiring for the daily scheduler run (queues are
-  declared in `server/lib/queue.ts`; nothing enqueues into them yet - use the
-  "Plan next day (automatic)" button or `POST /api/ip-pool/:id/plan-next-day`
-  to run it manually for now).
+  design for this pass - see IP_WARMUP_PLAN.md discussion). DNSBL checks
+  were added to this same manual-trigger run rather than the automatic
+  `reputation-poll` job, for consistency with that existing design choice.
 - Auth/login (intentionally skipped for now per the client's call - internal
   use only at this stage).
-- Content rotation across multiple subject/body variants (the schema has
-  `subjectVariants` on `Campaign` for this, but dispatch doesn't use it yet -
-  every send currently uses the single primary `subject`).
+- The exact Google Postmaster Tools v2 API request shape and Microsoft
+  SNDS's current (undocumented-stable) data endpoint - both were
+  implemented against the best available public information, but need
+  live verification once real OAuth apps are registered and connected
+  (the OAuth connect flow itself is solid/standards-based either way).
+- A live-verified `process-x-job`/`jobid-header X-Job` directive on the
+  PMTA box's `<source>` blocks - `server/lib/mailer.ts` sends the `X-Job`
+  header assuming PowerMTA is configured to echo it into the accounting
+  log's `jobId` field (needed for bounce/delivery correlation and JMRP
+  attribution); this should be confirmed/added on the server if not
+  already present.
+
 
 ## Local setup
 
@@ -167,4 +220,43 @@ curl -X POST http://localhost:3000/api/ip-pool/1/plan-next-day
 
 This runs the real pipeline (health metrics -> decision engine -> ramp
 schedule -> `warmup_state` write) for IP id `1`. With no bounce/complaint
-data yet, it should advance from day 1 (500/day) to day 2 (1,000/day).
+data yet, it should advance from day 1 (500/day) to day 2 (1,000/day). In
+production this runs automatically once daily (`server/lib/worker.ts`'s
+`ramp-scheduler` repeatable job) - this is for testing it on demand.
+
+## Going live: what needs doing on the PowerMTA box itself
+
+These are real operational steps outside this codebase, per-IP:
+
+1. **Add a `<smtp-user>` + `<source>` block** on the PMTA box for this IP
+   (see the conversation history / `IP_WARMUP_PLAN.md` for the exact
+   pattern used for `server1` - an additive file under
+   `/etc/pmta/parameters/`, never touching the shared/pre-existing config).
+   Enter that login + the IP's VirtualMTA name on this IP's detail page
+   here (**IP Pool -> (the IP) -> PowerMTA SMTP credentials**).
+2. **Enable job-id echoing** on that `<source>` block so bounce/delivery
+   correlation and JMRP attribution work:
+   ```
+   process-x-job yes
+   jobid-header X-Job
+   ```
+   (`server/lib/mailer.ts` sends this header on every send; without this,
+   sends still work, bounce/delivery ingestion just can't correlate them
+   back to a specific `send_events` row by job id - it'll still attribute
+   by `vmta` to the right IP either way.)
+3. **Deploy the accounting-log shipper** (`scripts/pmta-log-shipper.sh`) on
+   the PMTA box via cron - see the comment at the top of that script for
+   the exact cron line. This is what feeds real bounce/delivery data into
+   `computeHealthMetrics` instead of relying only on manually-triggered
+   checks.
+4. **Register OAuth apps** for Google Postmaster Tools (Google Cloud
+   Console) and Microsoft SNDS (Azure AD app registration) if you want
+   those reputation signals live - enter the Client ID/Secret and click
+   Connect on the Settings page. Both need the redirect URI
+   `<PUBLIC_BASE_URL>/api/oauth/google-postmaster/callback` /
+   `.../microsoft-snds/callback` registered on the provider's side.
+5. **Enroll in Microsoft JMRP** (same portal as SNDS enrollment) and point
+   its complaint reports at the same mailbox already used for
+   `marketing.<domain>`'s real MX, then fill in that mailbox's IMAP
+   details on the Settings page's JMRP fields.
+

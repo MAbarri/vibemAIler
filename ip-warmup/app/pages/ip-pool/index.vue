@@ -28,6 +28,7 @@ interface IpPoolEntry {
   warmupDay: number
   warmupStates: WarmupState[]
   engineDecisions: EngineDecision[]
+  smtpConfigured: boolean
 }
 
 const UButton = resolveComponent('UButton')
@@ -62,6 +63,14 @@ const columns: TableColumn<IpPoolEntry>[] = [
       ),
   },
   { accessorKey: 'warmupDay', header: 'Day' },
+  {
+    id: 'sendable',
+    header: 'Sending',
+    cell: ({ row }) =>
+      h(UBadge, { variant: 'subtle', color: row.original.smtpConfigured ? 'success' : 'neutral', size: 'sm' }, () =>
+        row.original.smtpConfigured ? 'SMTP configured' : 'Not configured',
+      ),
+  },
   {
     id: 'todayVolume',
     header: 'Sent / Target (today)',
@@ -138,7 +147,7 @@ async function onSubmit(event: FormSubmitEvent<Schema>) {
     <template #body>
       <UTable :data="ips ?? []" :columns="columns" :loading="pending" class="flex-1" />
 
-      <UModal v-model:open="addOpen" title="Add IP to pool" description="Starts at warmup day 1 (500/day).">
+      <UModal v-model:open="addOpen" title="Add IP to pool" description="Starts at warmup day 1 (500/day). Set SMTP credentials on the detail page afterward to make it able to actually send.">
         <template #body>
           <UForm :schema="schema" :state="state" class="space-y-4" @submit="onSubmit">
             <UFormField label="IP address" name="ipAddress" required>

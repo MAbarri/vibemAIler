@@ -9,6 +9,7 @@ const items = computed<NavigationMenuItem[]>(() => [
   { label: 'IP Pool', icon: 'i-lucide-server', to: '/ip-pool', active: route.path.startsWith('/ip-pool') },
   { label: 'DNS Health', icon: 'i-lucide-shield-check', to: '/dns-health', active: route.path.startsWith('/dns-health') },
   { label: 'Campaigns', icon: 'i-lucide-mail', to: '/campaigns', active: route.path.startsWith('/campaigns') },
+  { label: 'Recipient Lists', icon: 'i-lucide-users', to: '/recipient-lists', active: route.path.startsWith('/recipient-lists') },
   { label: 'Settings', icon: 'i-lucide-settings', to: '/settings', active: route.path.startsWith('/settings') },
 ])
 

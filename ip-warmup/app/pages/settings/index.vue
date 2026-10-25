@@ -19,10 +19,27 @@ interface IntegrationSetting {
   updatedAt: string | null
 }
 
+interface RampConfig {
+  anchors: { day: number; totalVolume: number }[]
+  ceiling: number
+  ispSplit: { gmail: number; outlook: number; other: number }
+}
+
+interface OAuthStatus {
+  provider: string
+  connected: boolean
+  clientId: string | null
+  scope: string | null
+  expiresAt: string | null
+}
+
 const toast = useToast()
 
 const { data: seedAccounts, refresh: refreshSeedAccounts } = await useFetch<SeedAccount[]>('/api/seed-accounts')
 const { data: settings, refresh: refreshSettings } = await useFetch<IntegrationSetting[]>('/api/integration-settings')
+const { data: rampConfig, refresh: refreshRampConfig } = await useFetch<RampConfig>('/api/ramp-settings')
+const { data: postmasterStatus, refresh: refreshPostmasterStatus } = await useFetch<OAuthStatus>('/api/oauth/google-postmaster/status')
+const { data: sndsStatus, refresh: refreshSndsStatus } = await useFetch<OAuthStatus>('/api/oauth/microsoft-snds/status')
 
 // --- Seed accounts ---
 const addSeedOpen = ref(false)
@@ -65,7 +82,7 @@ async function removeSeedAccount(id: number) {
 
 const providerLabel: Record<string, string> = { gmail_workspace: 'Gmail Workspace', outlook: 'Outlook' }
 
-// --- Integration settings ---
+// --- Integration settings (PowerMTA log path, JMRP IMAP mailbox) ---
 const settingInputs = reactive<Record<string, string>>({})
 const savingKey = ref<string | null>(null)
 
@@ -90,6 +107,89 @@ async function saveSetting(setting: IntegrationSetting) {
     savingKey.value = null
   }
 }
+
+// --- Ramp curve ---
+const rampAnchors = ref<{ day: number; totalVolume: number }[]>([])
+const rampCeiling = ref(100000)
+const rampGmailSplit = ref(0.4)
+const rampOutlookSplit = ref(0.4)
+const rampOtherSplit = ref(0.2)
+const savingRamp = ref(false)
+
+watchEffect(() => {
+  if (!rampConfig.value) return
+  rampAnchors.value = rampConfig.value.anchors.map((a) => ({ ...a }))
+  rampCeiling.value = rampConfig.value.ceiling
+  rampGmailSplit.value = rampConfig.value.ispSplit.gmail
+  rampOutlookSplit.value = rampConfig.value.ispSplit.outlook
+  rampOtherSplit.value = rampConfig.value.ispSplit.other
+})
+
+const splitSum = computed(() => rampGmailSplit.value + rampOutlookSplit.value + rampOtherSplit.value)
+
+function addAnchorRow() {
+  const lastDay = rampAnchors.value.at(-1)?.day ?? 0
+  rampAnchors.value.push({ day: lastDay + 1, totalVolume: 0 })
+}
+function removeAnchorRow(index: number) {
+  rampAnchors.value.splice(index, 1)
+}
+
+async function saveRampCurve() {
+  if (Math.abs(splitSum.value - 1) > 0.01) {
+    toast.add({ title: 'ISP split must add up to 1.0', description: `Currently ${splitSum.value.toFixed(2)}`, color: 'warning' })
+    return
+  }
+  savingRamp.value = true
+  try {
+    await $fetch('/api/ramp-settings', {
+      method: 'POST',
+      body: {
+        anchors: rampAnchors.value,
+        ceilingVolume: rampCeiling.value,
+        gmailSplit: rampGmailSplit.value,
+        outlookSplit: rampOutlookSplit.value,
+        otherSplit: rampOtherSplit.value,
+      },
+    })
+    toast.add({ title: 'Ramp curve saved', color: 'success' })
+    await refreshRampConfig()
+  } catch (err: any) {
+    toast.add({ title: 'Failed to save', description: err?.data?.statusMessage ?? String(err), color: 'error' })
+  } finally {
+    savingRamp.value = false
+  }
+}
+
+// --- Reputation API OAuth connections ---
+const oauthClientInputs = reactive<Record<string, { clientId: string; clientSecret: string }>>({
+  'google-postmaster': { clientId: '', clientSecret: '' },
+  'microsoft-snds': { clientId: '', clientSecret: '' },
+})
+const savingOAuthClient = ref<string | null>(null)
+
+async function saveOAuthClient(slug: 'google-postmaster' | 'microsoft-snds') {
+  const input = oauthClientInputs[slug]
+  if (!input.clientId || !input.clientSecret) {
+    toast.add({ title: 'Client ID and Client Secret are both required', color: 'warning' })
+    return
+  }
+  savingOAuthClient.value = slug
+  try {
+    await $fetch(`/api/oauth/${slug}/client-credentials`, { method: 'POST', body: input })
+    toast.add({ title: 'OAuth client saved - click Connect next', color: 'success' })
+    if (slug === 'google-postmaster') await refreshPostmasterStatus()
+    else await refreshSndsStatus()
+  } catch (err: any) {
+    toast.add({ title: 'Failed to save', description: err?.data?.statusMessage ?? String(err), color: 'error' })
+  } finally {
+    savingOAuthClient.value = null
+  }
+}
+
+function connect(slug: string) {
+  window.location.href = `/api/oauth/${slug}/start`
+}
 </script>
 
 <template>
@@ -105,14 +205,96 @@ async function saveSetting(setting: IntegrationSetting) {
     <template #body>
       <UCard>
         <template #header>
-          <div class="flex items-center justify-between">
-            <h3 class="text-sm font-semibold">Seed accounts</h3>
-            <UButton icon="i-lucide-plus" label="Add seed account" size="xs" color="neutral" variant="outline" @click="addSeedOpen = true" />
+          <h3 class="text-sm font-semibold">Ramp curve</h3>
+        </template>
+        <p class="text-xs text-muted mb-3">
+          Day → total daily volume anchors (interpolated geometrically in between), the steady-state ceiling once the
+          curve flattens out, and the ISP split applied to each day's total. Leave empty to use the plan's defaults.
+        </p>
+        <div class="space-y-2">
+          <div v-for="(anchor, i) in rampAnchors" :key="i" class="flex items-center gap-2">
+            <UFormField label="Day" class="w-24">
+              <UInput v-model.number="anchor.day" type="number" :min="1" class="w-full" />
+            </UFormField>
+            <UFormField label="Total volume/day" class="flex-1">
+              <UInput v-model.number="anchor.totalVolume" type="number" :min="1" class="w-full" />
+            </UFormField>
+            <UButton icon="i-lucide-trash-2" color="error" variant="ghost" size="sm" class="mt-5" @click="removeAnchorRow(i)" />
           </div>
+          <UButton icon="i-lucide-plus" label="Add anchor day" size="xs" color="neutral" variant="outline" @click="addAnchorRow" />
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4">
+          <UFormField label="Steady-state ceiling">
+            <UInput v-model.number="rampCeiling" type="number" :min="1" class="w-full" />
+          </UFormField>
+          <UFormField label="Gmail split">
+            <UInput v-model.number="rampGmailSplit" type="number" step="0.01" :min="0" :max="1" class="w-full" />
+          </UFormField>
+          <UFormField label="Outlook split">
+            <UInput v-model.number="rampOutlookSplit" type="number" step="0.01" :min="0" :max="1" class="w-full" />
+          </UFormField>
+          <UFormField label="Other split">
+            <UInput v-model.number="rampOtherSplit" type="number" step="0.01" :min="0" :max="1" class="w-full" />
+          </UFormField>
+        </div>
+        <p class="text-xs mt-2" :class="Math.abs(splitSum - 1) > 0.01 ? 'text-error' : 'text-muted'">
+          Split total: {{ splitSum.toFixed(2) }} (must equal 1.00)
+        </p>
+        <div class="flex justify-end mt-3">
+          <UButton label="Save ramp curve" :loading="savingRamp" @click="saveRampCurve" />
+        </div>
+      </UCard>
+
+      <UCard>
+        <template #header>
+          <h3 class="text-sm font-semibold">Reputation API connections</h3>
+        </template>
+        <p class="text-xs text-muted mb-3">
+          Both Google Postmaster Tools and Microsoft SNDS are OAuth-2.0-user-consent-only APIs (no service-account/API-key
+          mode exists for either) - register an OAuth client for each in Google Cloud Console / Azure AD app
+          registration first, save its Client ID/Secret below, then click Connect to complete the one-time consent flow.
+        </p>
+
+        <div class="space-y-4">
+          <div class="pb-4 border-b border-default">
+            <div class="flex items-center gap-2 mb-2">
+              <span class="text-sm font-medium">Google Postmaster Tools</span>
+              <UBadge :color="postmasterStatus?.connected ? 'success' : 'neutral'" variant="subtle" size="sm">
+                {{ postmasterStatus?.connected ? 'Connected' : 'Not connected' }}
+              </UBadge>
+            </div>
+            <div class="flex gap-2">
+              <UInput v-model="oauthClientInputs['google-postmaster'].clientId" placeholder="OAuth Client ID" class="flex-1" />
+              <UInput v-model="oauthClientInputs['google-postmaster'].clientSecret" type="password" placeholder="OAuth Client Secret" class="flex-1" />
+              <UButton label="Save" variant="outline" color="neutral" :loading="savingOAuthClient === 'google-postmaster'" @click="saveOAuthClient('google-postmaster')" />
+              <UButton label="Connect" @click="connect('google-postmaster')" />
+            </div>
+          </div>
+
+          <div>
+            <div class="flex items-center gap-2 mb-2">
+              <span class="text-sm font-medium">Microsoft SNDS</span>
+              <UBadge :color="sndsStatus?.connected ? 'success' : 'neutral'" variant="subtle" size="sm">
+                {{ sndsStatus?.connected ? 'Connected' : 'Not connected' }}
+              </UBadge>
+            </div>
+            <div class="flex gap-2">
+              <UInput v-model="oauthClientInputs['microsoft-snds'].clientId" placeholder="OAuth Client ID" class="flex-1" />
+              <UInput v-model="oauthClientInputs['microsoft-snds'].clientSecret" type="password" placeholder="OAuth Client Secret" class="flex-1" />
+              <UButton label="Save" variant="outline" color="neutral" :loading="savingOAuthClient === 'microsoft-snds'" @click="saveOAuthClient('microsoft-snds')" />
+              <UButton label="Connect" @click="connect('microsoft-snds')" />
+            </div>
+          </div>
+        </div>
+      </UCard>
+
+      <UCard>
+        <template #header>
+          <h3 class="text-sm font-semibold">Seed accounts</h3>
         </template>
         <div v-if="!seedAccounts?.length" class="text-sm text-muted">
           No seed accounts yet. Add Gmail Workspace and Outlook.com mailboxes you control to monitor inbox placement
-          (IP_WARMUP_PLAN.md section 9).
+          (separate spec, not wired up yet).
         </div>
         <ul v-else class="divide-y divide-default">
           <li v-for="a in seedAccounts" :key="a.id" class="py-2 flex items-center gap-3">
@@ -130,7 +312,7 @@ async function saveSetting(setting: IntegrationSetting) {
 
       <UCard>
         <template #header>
-          <h3 class="text-sm font-semibold">Integrations</h3>
+          <h3 class="text-sm font-semibold">Other integrations</h3>
         </template>
         <div v-if="!settings?.length" class="text-sm text-muted">Loading...</div>
         <div v-else class="space-y-4">
@@ -142,15 +324,7 @@ async function saveSetting(setting: IntegrationSetting) {
               </UBadge>
             </div>
             <div class="flex gap-2">
-              <UTextarea
-                v-if="s.key === 'google_postmaster_service_account'"
-                v-model="settingInputs[s.key]"
-                :placeholder="s.configured ? '•••••••• (set - paste a new value to replace)' : 'Paste service account JSON'"
-                :rows="3"
-                class="w-full font-mono text-xs"
-              />
               <UInput
-                v-else
                 v-model="settingInputs[s.key]"
                 :type="s.isSecret ? 'password' : 'text'"
                 :placeholder="s.isSecret ? (s.configured ? '•••••••• (set - enter a new value to replace)' : 'Enter value') : s.value || 'Enter value'"
