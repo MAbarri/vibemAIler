@@ -9,7 +9,7 @@ export default defineAppConfig({
     },
     dashboardPanel: {
       slots: {
-        body: 'flex flex-col gap-3 flex-1 overflow-y-auto p-3 sm:p-4',
+        body: 'flex flex-col gap-3 flex-1 min-h-0 overflow-y-auto p-3 sm:p-4',
       },
     },
     dashboardNavbar: {
@@ -20,7 +20,7 @@ export default defineAppConfig({
     dashboardSidebar: {
       slots: {
         header: 'h-12 shrink-0 flex items-center gap-1.5 px-3',
-        body: 'flex flex-col gap-3 flex-1 overflow-y-auto px-3 py-2',
+        body: 'flex flex-col gap-3 flex-1 min-h-0 overflow-y-auto px-3 py-2',
         footer: 'shrink-0 flex items-center gap-1.5 px-3 py-2',
       },
     },
