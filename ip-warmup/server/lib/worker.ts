@@ -6,11 +6,20 @@
  * works at this scale.
  */
 import { Worker } from 'bullmq'
-import { redisConnection, rampSchedulerQueue, campaignDispatchQueue, reputationPollQueue } from './queue'
+import {
+  redisConnection,
+  rampSchedulerQueue,
+  campaignDispatchQueue,
+  reputationPollQueue,
+  seedProbeQueue,
+  seedPollQueue,
+} from './queue'
 import { prisma } from './prisma'
 import { planNextDay } from '../jobs/ramp-scheduler'
 import { dispatchCampaignBatch } from '../jobs/campaign-dispatch'
 import { pollReputationSignals } from './reputation-poll'
+import { runSeedProbe } from '../jobs/seed-probe'
+import { pollSeedPlacements } from '../jobs/seed-placement-poll'
 
 const globalForWorkers = globalThis as unknown as { ipWarmupWorkersStarted?: boolean }
 
@@ -53,10 +62,17 @@ export async function startWorkers() {
   new Worker('ramp-scheduler', runRampSchedulerForAllIps, { connection: redisConnection })
   new Worker('campaign-dispatch', runDispatchForAllCampaigns, { connection: redisConnection })
   new Worker('reputation-poll', pollReputationSignals, { connection: redisConnection })
+  new Worker('seed-probe', runSeedProbe, { connection: redisConnection })
+  new Worker('seed-poll', pollSeedPlacements, { connection: redisConnection })
 
   // Repeat registration is idempotent (BullMQ keys repeatable jobs by name +
   // pattern/every, so re-adding the same one on every process start is a no-op).
   await rampSchedulerQueue.add('daily', {}, { repeat: { pattern: '5 0 * * *', tz: 'UTC' } })
   await campaignDispatchQueue.add('periodic', {}, { repeat: { every: 10 * 60 * 1000 } })
   await reputationPollQueue.add('periodic', {}, { repeat: { every: 60 * 60 * 1000 } })
+  // Independent scheduled probe (locked decision - not piggybacked on
+  // campaign dispatch): every 4h by default.
+  await seedProbeQueue.add('periodic', {}, { repeat: { every: 4 * 60 * 60 * 1000 } })
+  // Offset after probe sends to give mail time to land before checking.
+  await seedPollQueue.add('periodic', {}, { repeat: { every: 20 * 60 * 1000 } })
 }

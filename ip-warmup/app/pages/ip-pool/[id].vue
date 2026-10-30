@@ -71,7 +71,10 @@ interface DetailResponse {
     softBounceRate: number
     spamtrapHits: number
     blacklistHit: boolean
+    seedSpamPlacement: boolean
+    seedSpamPlacementRepeated: boolean
   }
+  placementStats: { inbox: number; spam: number; missing: number }
 }
 
 const route = useRoute()
@@ -166,6 +169,22 @@ const volumeChartData = computed(() => {
 
 const chartOptions = { responsive: true, maintainAspectRatio: false }
 
+const placementTotal = computed(() => {
+  const p = data.value?.placementStats
+  if (!p) return 0
+  return p.inbox + p.spam + p.missing
+})
+const placementPct = computed(() => {
+  const p = data.value?.placementStats
+  const total = placementTotal.value
+  if (!p || total === 0) return { inbox: 0, spam: 0, missing: 0 }
+  return {
+    inbox: (p.inbox / total) * 100,
+    spam: (p.spam / total) * 100,
+    missing: (p.missing / total) * 100,
+  }
+})
+
 const actionColor: Record<string, 'success' | 'warning' | 'error' | 'neutral'> = {
   advance: 'success',
   freeze: 'warning',
@@ -258,6 +277,32 @@ const actionColor: Record<string, 'success' | 'warning' | 'error' | 'neutral'> =
             <p class="text-xl font-semibold">{{ (data.metrics.softBounceRate * 100).toFixed(1) }}%</p>
           </UCard>
         </div>
+
+        <UCard>
+          <template #header>
+            <div class="flex items-center gap-2">
+              <h3 class="text-sm font-semibold">Seed inbox placement (30d)</h3>
+              <UBadge v-if="data.metrics.seedSpamPlacementRepeated" color="error" variant="subtle" size="sm">repeated spam placement</UBadge>
+              <UBadge v-else-if="data.metrics.seedSpamPlacement" color="warning" variant="subtle" size="sm">spam placement detected</UBadge>
+            </div>
+          </template>
+          <div v-if="placementTotal === 0" class="text-sm text-muted">
+            No placement checks recorded yet for this IP - add seed accounts in Settings and wait for the next probe +
+            poll cycle (server/jobs/seed-probe.ts, server/jobs/seed-placement-poll.ts).
+          </div>
+          <template v-else>
+            <div class="flex h-3 rounded-full overflow-hidden bg-elevated">
+              <div class="bg-success" :style="{ width: `${placementPct.inbox}%` }" />
+              <div class="bg-error" :style="{ width: `${placementPct.spam}%` }" />
+              <div class="bg-neutral-400 dark:bg-neutral-600" :style="{ width: `${placementPct.missing}%` }" />
+            </div>
+            <div class="flex gap-4 mt-2 text-xs text-muted">
+              <span><span class="inline-block w-2 h-2 rounded-full bg-success mr-1" />Inbox {{ data.placementStats.inbox }} ({{ placementPct.inbox.toFixed(0) }}%)</span>
+              <span><span class="inline-block w-2 h-2 rounded-full bg-error mr-1" />Spam {{ data.placementStats.spam }} ({{ placementPct.spam.toFixed(0) }}%)</span>
+              <span><span class="inline-block w-2 h-2 rounded-full bg-neutral-400 dark:bg-neutral-600 mr-1" />Missing {{ data.placementStats.missing }} ({{ placementPct.missing.toFixed(0) }}%)</span>
+            </div>
+          </template>
+        </UCard>
 
         <UCard>
           <template #header><h3 class="text-sm font-semibold">Target vs. sent volume</h3></template>

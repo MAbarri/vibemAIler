@@ -11,6 +11,12 @@ const KNOWN_KEYS = [
   { key: 'jmrp_imap_port', label: 'JMRP complaint mailbox - IMAP port', isSecret: false },
   { key: 'jmrp_imap_username', label: 'JMRP complaint mailbox - username', isSecret: false },
   { key: 'jmrp_imap_password', label: 'JMRP complaint mailbox - password', isSecret: true },
+  // Phase E - seed probe (server/jobs/seed-probe.ts) and placement poll
+  // (server/jobs/seed-placement-poll.ts) tuning.
+  { key: 'seed_probe_from_name', label: 'Seed probe - From name', isSecret: false },
+  { key: 'seed_probe_from_email', label: 'Seed probe - From email', isSecret: false },
+  { key: 'seed_probe_sample_size', label: 'Seed probe - sample size per cycle (default 50)', isSecret: false },
+  { key: 'seed_poll_concurrency', label: 'Seed placement poll - concurrent IMAP connections (default 15)', isSecret: false },
 ] as const
 
 export default defineEventHandler(async () => {

@@ -49,7 +49,7 @@ export async function computeHealthMetrics(
 
   const ip = await prisma.ipPool.findUniqueOrThrow({ where: { id: ipId } })
 
-  const [sent, hardBounces, softBounces, spamtrapHits, complaints, blacklistCheck, sndsCheck, postmasterMetric] =
+  const [sent, hardBounces, softBounces, spamtrapHits, complaints, blacklistCheck, sndsCheck, postmasterMetric, spamPlacements] =
     await Promise.all([
       prisma.sendEvent.count({ where: { ipId, sentAt: { gte: since } } }),
       prisma.bounceEvent.count({
@@ -72,9 +72,16 @@ export async function computeHealthMetrics(
       // configured domains is used as a stand-in for "this IP's" rate.
       // Revisit with a real domain<->IP mapping once there's more than one.
       prisma.postmasterMetric.findFirst({ orderBy: { checkedAt: 'desc' } }),
+      // Seed inbox-placement checks (server/jobs/seed-placement-poll.ts)
+      // that landed in spam, for sends made through this IP in the window.
+      prisma.placementCheck.findMany({
+        where: { folder: 'spam', checkedAt: { gte: since }, sendEvent: { ipId } },
+        select: { seedAccountId: true },
+      }),
     ])
 
   const denominator = Math.max(sent, 1)
+  const distinctSeedsInSpam = new Set(spamPlacements.map((p) => p.seedAccountId)).size
 
   return {
     complaintRate: complaints / denominator,
@@ -84,11 +91,12 @@ export async function computeHealthMetrics(
     blacklistHit: blacklistCheck?.status === 'fail',
     snds: sndsCheck ? { status: sndsCheck.blocked ? 'red' : 'green' } : undefined,
     gmailSpamRate: postmasterMetric?.spamRate ?? undefined,
-    // TODO: seed-mailbox inbox-placement polling is a separate, deferred
-    // spec (per explicit instruction) - stays stubbed healthy until that
-    // lands.
-    seedSpamPlacement: false,
-    seedSpamPlacementRepeated: false,
+    // "Repeated" = spam-folder placement across >= 2 distinct seed
+    // accounts in the window, not just one (a single seed landing in spam
+    // once is a warning - freeze; the same pattern recurring across
+    // multiple independent seeds is a much stronger signal - pause).
+    seedSpamPlacement: distinctSeedsInSpam > 0,
+    seedSpamPlacementRepeated: distinctSeedsInSpam >= 2,
   }
 }
 

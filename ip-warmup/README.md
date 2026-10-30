@@ -49,10 +49,24 @@ PowerMTA/seed accounts exist) the feedback ingestion that drives both.
 - **`server/lib/jmrp-poll.ts`** - IMAP poller for Microsoft JMRP complaint
   reports (ARF format), correlated via the `X-Job` header where the
   complaining provider preserves it.
+- **`server/lib/seed-account-import.ts`** + **`server/api/seed-accounts/import.post.ts`**
+  - bulk CSV seed-account import at real scale (~4,000 mailboxes), same
+  4-column format (`email,username,display_name,password`) as vibemAIler's
+  sender lists.
+- **`server/jobs/seed-probe.ts`** - independent scheduled probe: sends a
+  fixed internal test message to a rotating sample of seed accounts every
+  cycle, through whichever active+sendable IP has remaining quota for that
+  seed's ISP group - counts against the real daily ramp quota, exactly like
+  a campaign send.
+- **`server/jobs/seed-placement-poll.ts`** - concurrency-limited IMAP poll
+  (`server/lib/concurrency.ts`) of seed mailboxes for inbox vs. spam/missing
+  placement of the probe sends above, correlated via the same `X-Job`
+  header convention used everywhere else.
 - **`server/lib/worker.ts`** + **`server/plugins/start-workers.ts`** - BullMQ
   workers + repeatable jobs (ramp-scheduler daily, campaign-dispatch every
-  10 min, reputation-poll hourly), started in the same process as the HTTP
-  server - no separate worker process to deploy.
+  10 min, reputation-poll hourly, seed-probe every 4h, seed-poll every
+  20 min), started in the same process as the HTTP server - no separate
+  worker process to deploy.
 - **`server/api/recipient-lists/*`** - real, directly-configurable
   recipient lists (email + optional first name), as an alternative to the
   engagement-proxy tiering.
@@ -77,9 +91,8 @@ PowerMTA/seed accounts exist) the feedback ingestion that drives both.
   metrics -> decision engine -> writes `warmup_state`) *and* the manual
   override path (`applyManualAction`: pause/resume/freeze/force-advance/
   rollback) - both go through the same audit-logged write path.
-  `computeHealthMetrics` reads real blacklist/SNDS/Postmaster signals now,
-  not hardcoded "always healthy" stubs (seed-placement is still stubbed -
-  separate spec, not in scope for this pass).
+  `computeHealthMetrics` reads real blacklist/SNDS/Postmaster/seed-placement
+  signals now, not hardcoded "always healthy" stubs.
 - **`server/api/ip-pool/*`** - list, create, detail (with 30-day history for
   charts), edit (including SMTP credentials + VirtualMTA name), retire,
   manual actions, and "run scheduler now".
@@ -98,8 +111,9 @@ PowerMTA/seed accounts exist) the feedback ingestion that drives both.
     form (host/port/username/password/VirtualMTA name, password encrypted
     at rest), manual control buttons (Pause/Resume/Freeze/Force advance/
     Rollback 50%/run scheduler now), a target-vs-sent volume chart
-    (Chart.js), current health metrics, full decision history, and recent
-    bounce events.
+    (Chart.js), current health metrics, a seed inbox-placement breakdown
+    (inbox/spam/missing, 30d), full decision history, and recent bounce
+    events.
   - **DNS Health** (`app/pages/dns-health/index.vue`): real, live SPF/DKIM/
     DMARC/blacklist checks (via Node's built-in `dns/promises`, no external
     API) for configured domains, plus a PTR/rDNS check for every active IP,
@@ -117,7 +131,8 @@ PowerMTA/seed accounts exist) the feedback ingestion that drives both.
     upload/delete real recipient lists (`email,first_name` CSV).
   - **Settings** (`app/pages/settings/index.vue`): a ramp-curve editor
     (anchors + ISP split + ceiling), Google Postmaster Tools/Microsoft SNDS
-    OAuth "Connect" flow, JMRP IMAP mailbox settings, seed account CRUD,
+    OAuth "Connect" flow, JMRP IMAP mailbox settings, bulk CSV seed-account
+    import + a paginated/searchable seed account table (bulk delete too),
     and the PowerMTA accounting log path - secrets are AES-256-GCM
     encrypted at rest (`server/lib/secrets.ts`), write-only from the
     browser's perspective, never echoed back decrypted.
@@ -138,9 +153,6 @@ locale-dependent date formatting, and a UTC-vs-local-time day-boundary bug.
 
 ## Not built yet (intentionally deferred)
 
-- Seed-mailbox inbox-placement polling (Gmail/Outlook) - explicitly a
-  separate, later spec, not part of this pass. `computeHealthMetrics`
-  still stubs this signal as healthy.
 - Scheduling DNS checks automatically (currently manual-trigger only, by
   design for this pass - see IP_WARMUP_PLAN.md discussion). DNSBL checks
   were added to this same manual-trigger run rather than the automatic

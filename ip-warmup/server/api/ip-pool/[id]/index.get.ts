@@ -9,7 +9,7 @@ export default defineEventHandler(async (event) => {
 
   const since30d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
 
-  const [ip, warmupStates, bounceEvents, complaintEvents, engineDecisions, metrics] =
+  const [ip, warmupStates, bounceEvents, complaintEvents, engineDecisions, metrics, placementChecks] =
     await Promise.all([
       prisma.ipPool.findUnique({ where: { id }, omit: { smtpPasswordEncrypted: true } }),
       prisma.warmupState.findMany({
@@ -32,6 +32,12 @@ export default defineEventHandler(async (event) => {
         take: 20,
       }),
       computeHealthMetrics(id),
+      // Seed inbox-placement results (server/jobs/seed-placement-poll.ts)
+      // for probe sends made through this IP - inbox/spam/missing split.
+      prisma.placementCheck.findMany({
+        where: { checkedAt: { gte: since30d }, sendEvent: { ipId: id } },
+        select: { folder: true },
+      }),
     ])
 
   if (!ip) {
@@ -40,5 +46,11 @@ export default defineEventHandler(async (event) => {
 
   const smtpConfigured = !!(ip.smtpHost && ip.smtpPort && ip.smtpUsername)
 
-  return { ip: { ...ip, smtpConfigured }, warmupStates, bounceEvents, complaintEvents, engineDecisions, metrics }
+  const placementStats = {
+    inbox: placementChecks.filter((p) => p.folder === 'inbox').length,
+    spam: placementChecks.filter((p) => p.folder === 'spam').length,
+    missing: placementChecks.filter((p) => p.folder === 'missing').length,
+  }
+
+  return { ip: { ...ip, smtpConfigured }, warmupStates, bounceEvents, complaintEvents, engineDecisions, metrics, placementStats }
 })

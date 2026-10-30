@@ -25,8 +25,12 @@ export const rampSchedulerQueue = new Queue('ramp-scheduler', { connection: redi
  */
 export const logIngestQueue = new Queue('log-ingest', { connection: redisConnection })
 
-/** Polls seed mailboxes (Gmail/Outlook) for inbox vs spam placement. Out of
- *  scope for this pass - seed monitoring has its own separate spec. */
+/** Sends a probe message to a rotating sample of seed accounts, counting
+ *  against the daily ramp quota same as a real campaign send (server/jobs/seed-probe.ts). */
+export const seedProbeQueue = new Queue('seed-probe', { connection: redisConnection })
+
+/** Concurrency-limited IMAP poll of seed mailboxes (Gmail/Outlook) for
+ *  inbox vs spam placement of the probe sends above (server/jobs/seed-placement-poll.ts). */
 export const seedPollQueue = new Queue('seed-poll', { connection: redisConnection })
 
 /** Dispatches a campaign's recipients to PowerMTA respecting daily quotas. */

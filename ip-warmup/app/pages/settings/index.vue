@@ -1,13 +1,22 @@
 <script setup lang="ts">
+import { h, resolveComponent } from 'vue'
 import { z } from 'zod'
-import type { FormSubmitEvent } from '@nuxt/ui'
+import type { FormSubmitEvent, TableColumn } from '@nuxt/ui'
 
 interface SeedAccount {
   id: number
   provider: 'gmail_workspace' | 'outlook'
   address: string
+  username: string | null
   credentialsRef: string
   hasSecret: boolean
+}
+
+interface SeedAccountsResponse {
+  total: number
+  page: number
+  pageSize: number
+  accounts: SeedAccount[]
 }
 
 interface IntegrationSetting {
@@ -35,13 +44,138 @@ interface OAuthStatus {
 
 const toast = useToast()
 
-const { data: seedAccounts, refresh: refreshSeedAccounts } = await useFetch<SeedAccount[]>('/api/seed-accounts')
+const UButton = resolveComponent('UButton')
+const UCheckbox = resolveComponent('UCheckbox')
+
+// --- Seed accounts (paginated/searchable - bulk CSV import can bring in ~4,000 rows) ---
+const seedPage = ref(1)
+const seedPageSize = ref(50)
+const seedSearch = ref('')
+const selectedSeedIds = ref<number[]>([])
+
+const {
+  data: seedAccountsResp,
+  refresh: refreshSeedAccounts,
+  pending: seedAccountsPending,
+} = await useFetch<SeedAccountsResponse>('/api/seed-accounts', {
+  query: computed(() => ({ page: seedPage.value, pageSize: seedPageSize.value, search: seedSearch.value || undefined })),
+})
+
 const { data: settings, refresh: refreshSettings } = await useFetch<IntegrationSetting[]>('/api/integration-settings')
 const { data: rampConfig, refresh: refreshRampConfig } = await useFetch<RampConfig>('/api/ramp-settings')
 const { data: postmasterStatus, refresh: refreshPostmasterStatus } = await useFetch<OAuthStatus>('/api/oauth/google-postmaster/status')
 const { data: sndsStatus, refresh: refreshSndsStatus } = await useFetch<OAuthStatus>('/api/oauth/microsoft-snds/status')
 
-// --- Seed accounts ---
+const seedTotalPages = computed(() => Math.max(1, Math.ceil((seedAccountsResp.value?.total ?? 0) / seedPageSize.value)))
+const allOnPageSelected = computed(() => {
+  const rows = seedAccountsResp.value?.accounts ?? []
+  return rows.length > 0 && rows.every((r) => selectedSeedIds.value.includes(r.id))
+})
+
+function toggleSeedSelection(id: number) {
+  const idx = selectedSeedIds.value.indexOf(id)
+  if (idx === -1) selectedSeedIds.value.push(id)
+  else selectedSeedIds.value.splice(idx, 1)
+}
+
+function toggleSelectAllOnPage() {
+  const rows = seedAccountsResp.value?.accounts ?? []
+  if (allOnPageSelected.value) {
+    selectedSeedIds.value = selectedSeedIds.value.filter((id) => !rows.some((r) => r.id === id))
+  } else {
+    const ids = new Set(selectedSeedIds.value)
+    for (const r of rows) ids.add(r.id)
+    selectedSeedIds.value = [...ids]
+  }
+}
+
+const bulkDeleting = ref(false)
+async function bulkDeleteSelected() {
+  if (selectedSeedIds.value.length === 0) return
+  bulkDeleting.value = true
+  try {
+    const res = await $fetch<{ deleted: number }>('/api/seed-accounts/bulk-delete', {
+      method: 'POST',
+      body: { ids: selectedSeedIds.value },
+    })
+    toast.add({ title: `Deleted ${res.deleted} seed accounts`, color: 'success' })
+    selectedSeedIds.value = []
+    await refreshSeedAccounts()
+  } catch (err: any) {
+    toast.add({ title: 'Bulk delete failed', description: err?.data?.statusMessage ?? String(err), color: 'error' })
+  } finally {
+    bulkDeleting.value = false
+  }
+}
+
+const seedColumns: TableColumn<SeedAccount>[] = [
+  {
+    id: 'select',
+    header: () => h(UCheckbox, { modelValue: allOnPageSelected.value, 'onUpdate:modelValue': toggleSelectAllOnPage }),
+    cell: ({ row }) =>
+      h(UCheckbox, {
+        modelValue: selectedSeedIds.value.includes(row.original.id),
+        'onUpdate:modelValue': () => toggleSeedSelection(row.original.id),
+      }),
+  },
+  {
+    id: 'provider',
+    header: 'Provider',
+    cell: ({ row }) => providerLabel[row.original.provider],
+  },
+  { accessorKey: 'address', header: 'Address' },
+  { id: 'username', header: 'Username', cell: ({ row }) => row.original.username || row.original.address },
+  {
+    id: 'secret',
+    header: 'Secret',
+    cell: ({ row }) => (row.original.hasSecret ? 'configured' : 'not set'),
+  },
+  {
+    id: 'actions',
+    header: '',
+    meta: { class: { td: 'text-right' } },
+    cell: ({ row }) =>
+      h(UButton, {
+        icon: 'i-lucide-trash-2',
+        size: 'xs',
+        color: 'error',
+        variant: 'ghost',
+        onClick: () => removeSeedAccount(row.original.id),
+      }),
+  },
+]
+
+// --- Bulk CSV import ---
+const bulkImportOpen = ref(false)
+const bulkImporting = ref(false)
+const bulkImportProvider = ref<'gmail_workspace' | 'outlook'>('gmail_workspace')
+const bulkImportCsv = ref('')
+
+async function onBulkImport() {
+  if (!bulkImportCsv.value.trim()) {
+    toast.add({ title: 'Paste CSV content first', color: 'warning' })
+    return
+  }
+  bulkImporting.value = true
+  try {
+    const res = await $fetch<{ imported: number; skipped: number }>('/api/seed-accounts/import', {
+      method: 'POST',
+      body: { provider: bulkImportProvider.value, csv: bulkImportCsv.value },
+    })
+    toast.add({ title: `Imported ${res.imported} seed accounts (${res.skipped} skipped)`, color: 'success' })
+    bulkImportOpen.value = false
+    bulkImportCsv.value = ''
+    seedPage.value = 1
+    await refreshSeedAccounts()
+  } catch (err: any) {
+    toast.add({ title: 'Bulk import failed', description: err?.data?.statusMessage ?? String(err), color: 'error' })
+  } finally {
+    bulkImporting.value = false
+  }
+}
+
+// --- Seed accounts: add one-by-one ---
+
 const addSeedOpen = ref(false)
 const addingSeed = ref(false)
 
@@ -290,24 +424,48 @@ function connect(slug: string) {
 
       <UCard>
         <template #header>
-          <h3 class="text-sm font-semibold">Seed accounts</h3>
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold">Seed accounts</h3>
+            <div class="flex gap-2">
+              <UButton
+                v-if="selectedSeedIds.length"
+                :label="`Delete ${selectedSeedIds.length} selected`"
+                icon="i-lucide-trash-2"
+                size="xs"
+                color="error"
+                variant="outline"
+                :loading="bulkDeleting"
+                @click="bulkDeleteSelected"
+              />
+              <UButton label="Bulk import CSV" icon="i-lucide-upload" size="xs" color="neutral" variant="outline" @click="bulkImportOpen = true" />
+              <UButton label="Add one" icon="i-lucide-plus" size="xs" variant="outline" @click="addSeedOpen = true" />
+            </div>
+          </div>
         </template>
-        <div v-if="!seedAccounts?.length" class="text-sm text-muted">
-          No seed accounts yet. Add Gmail Workspace and Outlook.com mailboxes you control to monitor inbox placement
-          (separate spec, not wired up yet).
+
+        <p class="text-xs text-muted mb-3">
+          Receive the independent seed-mailbox probe (server/jobs/seed-probe.ts) on a rotating schedule and report back
+          inbox vs. spam placement, feeding the ramp decision engine's seed-spam-placement signal.
+        </p>
+
+        <UInput v-model="seedSearch" icon="i-lucide-search" placeholder="Search by address" class="mb-3 max-w-sm" @update:model-value="seedPage = 1" />
+
+        <UTable :data="seedAccountsResp?.accounts ?? []" :columns="seedColumns" :loading="seedAccountsPending" class="flex-1" />
+
+        <div v-if="!seedAccountsResp?.accounts?.length" class="text-sm text-muted mt-2">
+          No seed accounts yet. Bulk-import a CSV (email,username,display_name,password - same format as vibemAIler's
+          sender lists) or add Gmail Workspace / Outlook.com mailboxes one at a time.
         </div>
-        <ul v-else class="divide-y divide-default">
-          <li v-for="a in seedAccounts" :key="a.id" class="py-2 flex items-center gap-3">
-            <UBadge variant="subtle" color="neutral" size="sm">{{ providerLabel[a.provider] }}</UBadge>
-            <span class="font-medium text-sm">{{ a.address }}</span>
-            <span class="text-xs text-muted">{{ a.credentialsRef }}</span>
-            <UBadge :color="a.hasSecret ? 'success' : 'warning'" variant="subtle" size="sm">
-              {{ a.hasSecret ? 'secret configured' : 'no secret set' }}
-            </UBadge>
-            <div class="flex-1" />
-            <UButton icon="i-lucide-trash-2" color="error" variant="ghost" size="xs" @click="removeSeedAccount(a.id)" />
-          </li>
-        </ul>
+
+        <div v-if="seedAccountsResp && seedAccountsResp.total > seedPageSize" class="flex items-center justify-between mt-3">
+          <p class="text-xs text-muted">
+            {{ seedAccountsResp.total }} seed accounts - page {{ seedPage }} of {{ seedTotalPages }}
+          </p>
+          <div class="flex gap-2">
+            <UButton size="xs" color="neutral" variant="outline" label="Previous" :disabled="seedPage <= 1" @click="seedPage -= 1" />
+            <UButton size="xs" color="neutral" variant="outline" label="Next" :disabled="seedPage >= seedTotalPages" @click="seedPage += 1" />
+          </div>
+        </div>
       </UCard>
 
       <UCard>
@@ -335,6 +493,28 @@ function connect(slug: string) {
           </div>
         </div>
       </UCard>
+
+      <UModal v-model:open="bulkImportOpen" title="Bulk import seed accounts" :ui="{ content: 'max-w-xl' }">
+        <template #body>
+          <div class="space-y-4">
+            <UFormField label="Provider" description="One provider applies to the whole batch - run this twice to mix Gmail Workspace and Outlook">
+              <USelect
+                v-model="bulkImportProvider"
+                :items="[{ label: 'Gmail Workspace', value: 'gmail_workspace' }, { label: 'Outlook', value: 'outlook' }]"
+                value-key="value"
+                class="w-full"
+              />
+            </UFormField>
+            <UFormField label="CSV" description="One per line: email,username,display_name,password (same format as vibemAIler's sender lists)">
+              <UTextarea v-model="bulkImportCsv" :rows="12" placeholder="seed1@clientworkspace.example,seed1@clientworkspace.example,Seed One,hunter2" class="w-full font-mono text-sm" />
+            </UFormField>
+            <div class="flex justify-end gap-2">
+              <UButton color="neutral" variant="outline" label="Cancel" @click="bulkImportOpen = false" />
+              <UButton label="Import" :loading="bulkImporting" @click="onBulkImport" />
+            </div>
+          </div>
+        </template>
+      </UModal>
 
       <UModal v-model:open="addSeedOpen" title="Add seed account">
         <template #body>

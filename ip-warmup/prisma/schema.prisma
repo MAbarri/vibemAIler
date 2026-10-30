@@ -311,11 +311,23 @@ model SeedAccount {
   id             Int          @id @default(autoincrement())
   provider       SeedProvider
   address        String       @unique
+  /// IMAP/SMTP auth username, if different from the mailbox address -
+  /// bulk CSV import (server/lib/seed-account-import.ts) mirrors
+  /// vibemAIler's 4-column sender format, which always has a separate
+  /// username column. Falls back to `address` when null (true for
+  /// one-by-one-added seeds and for most real Gmail/Outlook mailboxes,
+  /// where the IMAP login is the address itself).
+  username       String?      @map("username")
   /// human label for where the real credential lives (vault path, etc.)
   credentialsRef String       @map("credentials_ref")
   /// AES-256-GCM encrypted secret (app password / OAuth refresh token),
   /// set via Settings - server/lib/secrets.ts. Never returned decrypted to the client.
   encryptedSecret String?     @map("encrypted_secret")
+  /// last time this seed was picked for a probe send - the rotating
+  /// sample (server/jobs/seed-probe.ts) orders by this ascending (nulls
+  /// first) so the whole pool gets covered evenly over time, instead of
+  /// a separately persisted cursor/offset.
+  lastProbedAt   DateTime?    @map("last_probed_at")
 
   placementChecks PlacementCheck[]
 
@@ -331,6 +343,11 @@ model PlacementCheck {
   folder        PlacementFolder?
   checkedAt     DateTime        @default(now()) @map("checked_at")
 
+  /// One placement result per seed account per probe send - lets
+  /// server/jobs/seed-placement-poll.ts upsert/retry idempotently (a
+  /// re-run after a crash, or two overlapping concurrency-limited workers,
+  /// won't double-count the same message).
+  @@unique([seedAccountId, sendEventId])
   @@map("placement_checks")
 }
 
