@@ -4,7 +4,7 @@
  * that has smtpHost/smtpPort/smtpUsername/smtpPasswordEncrypted set owns
  * its own nodemailer transporter, cached by ip id.
  *
- * Two things every send carries, both required by IP_WARMUP_PLAN.md:
+ * Three things every send carries, all required by IP_WARMUP_PLAN.md:
  * - A `jobId` (random, generated here - not the DB id, since the message
  *   has to be accepted by PowerMTA before we know it was really "sent")
  *   passed as the `X-Job` header. PowerMTA must be configured with
@@ -12,6 +12,13 @@
  *   this to round-trip into its accounting log's `jobId` field, which is
  *   what server/lib/pmta-log-ingest.ts correlates bounces/deliveries back
  *   to send_events with.
+ * - An `X-virtual-MTA` header (when ip.vmtaName is set) so PowerMTA
+ *   actually routes this message out through this IP's own VirtualMTA.
+ *   This is the ONLY way PowerMTA picks a VirtualMTA for an inbound
+ *   connection that isn't naturally pinned to one (see its docs, section
+ *   8.4.1) - without it, every IP sharing a PMTA instance/listener would
+ *   be indistinguishable to PowerMTA, defeating the entire point of
+ *   separate per-IP warmup cohorts on one box.
  * - A real one-click `List-Unsubscribe`/`List-Unsubscribe-Post` header
  *   pair (RFC 8058), using a stateless signed token (no DB round-trip
  *   needed to verify) rather than a "type your email" flow.
@@ -28,6 +35,17 @@ export interface SendableIp {
   smtpPort: number | null
   smtpUsername: string | null
   smtpPasswordEncrypted: string | null
+  /** PowerMTA VirtualMTA name (see IpPool.vmtaName) - sent as an
+   * X-virtual-MTA header so PowerMTA actually routes this message through
+   * this IP's own VirtualMTA, instead of its anonymous/any-local
+   * "{default}" one. Required once more than one VirtualMTA shares a
+   * single PMTA instance/listener (PowerMTA's own docs, section 8.4.1,
+   * "Selecting a VirtualMTA with a X-virtual-MTA Header" - there is no
+   * other way to pick a VirtualMTA for an already-authenticated/trusted
+   * inbound connection). Optional only for backward compatibility with
+   * any IpPool row that predates this field being wired up here.
+   */
+  vmtaName?: string | null
 }
 
 export function isIpSendable(ip: SendableIp): boolean {
@@ -175,6 +193,7 @@ export async function sendCampaignMail(input: SendCampaignMailInput): Promise<Se
     text: variant.bodyText ? personalize(variant.bodyText, to, input.firstName) : undefined,
     headers: {
       'X-Job': jobId,
+      ...(ip.vmtaName ? { 'X-virtual-MTA': ip.vmtaName } : {}),
       'List-Unsubscribe': listUnsubscribeValue,
       'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
     },

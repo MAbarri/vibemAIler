@@ -12,6 +12,9 @@ export default defineEventHandler(async (event) => {
     sinkWorkerScriptName?: string
     sinkWebhookSecret?: string
     pmtaLicense?: string
+    dkimSelector?: string
+    dkimDomain?: string
+    dkimPrivateKey?: string
   }>(event)
 
   const data = {
@@ -26,7 +29,12 @@ export default defineEventHandler(async (event) => {
     sinkApiToken: (body.sinkApiToken ?? '').trim(),
     sinkWorkerScriptName: (body.sinkWorkerScriptName ?? '').trim() || 'sink',
     sinkWebhookSecret: (body.sinkWebhookSecret ?? '').trim(),
-    pmtaLicense: body.pmtaLicense ?? ''
+    pmtaLicense: body.pmtaLicense ?? '',
+    dkimSelector: (body.dkimSelector ?? '').trim(),
+    dkimDomain: (body.dkimDomain ?? '').trim(),
+    // Not trimmed - a pasted PEM's exact whitespace/newlines must be
+    // preserved verbatim for the key to parse correctly.
+    dkimPrivateKey: body.dkimPrivateKey ?? ''
   }
 
   await prisma.appSetting.upsert({

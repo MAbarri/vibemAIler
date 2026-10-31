@@ -357,8 +357,20 @@ function resolveRelayCreds(vmta: VmtaRow): { host: string, port: number, usernam
  * entirely (PMTA doesn't need to attempt it — the local connection is
  * never encrypted, stunnel handles that transparently further down the
  * chain). smtp-source-ip is only included when a sourceIp was actually
- * provided (most single-IP VPSes don't need one). */
-function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, username: string, password: string, localPort: number }): string {
+ * provided (most single-IP VPSes don't need one).
+ *
+ * `dkim` is only ever passed (and only ever applied) for direct-type rows —
+ * relay rows forward through an upstream account that signs (or doesn't)
+ * with its own domain, so this app signing on top would be both
+ * unnecessary and wrong (it would sign as AppSetting.dkimDomain even though
+ * the relayed From address is some other domain entirely). See
+ * AppSetting.dkimSelector/dkimDomain/dkimPrivateKey and
+ * applyVmtaConfigs's upload of the key file this `keyPath` points at. */
+function renderVmtaBlock(
+  vmta: VmtaRow,
+  creds?: { host: string, port: number, username: string, password: string, localPort: number },
+  dkim?: { selector: string, domain: string, keyPath: string }
+): string {
   if (vmta.type === 'relay' && creds) {
     const lines = [`<virtual-mta ${vmta.name}>`]
     if (vmta.sourceIp) lines.push(`    smtp-source-ip ${vmta.sourceIp}`)
@@ -374,11 +386,20 @@ function renderVmtaBlock(vmta: VmtaRow, creds?: { host: string, port: number, us
     return lines.join('\n')
   }
 
-  return [
+  const lines = [
     `<virtual-mta ${vmta.name}>`,
-    `    smtp-source-host ${vmta.sourceIp} ${pmtaQuote(vmta.heloDomain ?? '')}`,
-    '</virtual-mta>'
-  ].join('\n')
+    `    smtp-source-host ${vmta.sourceIp} ${pmtaQuote(vmta.heloDomain ?? '')}`
+  ]
+  if (dkim) {
+    lines.push(
+      `    domain-key ${dkim.selector},${dkim.domain},${dkim.keyPath}`,
+      '    <domain *>',
+      '        dkim-sign yes',
+      '    </domain>'
+    )
+  }
+  lines.push('</virtual-mta>')
+  return lines.join('\n')
 }
 
 /** Base local port that relay vmta files route to — this is the rewrite
@@ -1006,6 +1027,28 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
     const vmtaFilesDir = join(tmpDir, 'vmtas')
     await mkdir(vmtaFilesDir)
 
+    // DKIM (see AppSetting.dkimSelector/dkimDomain/dkimPrivateKey) — one
+    // account-wide keypair, uploaded here (idempotent, cheap) and referenced
+    // from every direct VMTA rendered below. Only actually uploaded/used
+    // when all three fields are populated; otherwise direct VMTAs render
+    // with no DKIM directives at all, same as before this existed.
+    const appSetting = await prisma.appSetting.findUnique({ where: { id: 1 } })
+    let dkim: { selector: string, domain: string, keyPath: string } | undefined
+    if (appSetting?.dkimSelector?.trim() && appSetting?.dkimDomain?.trim() && appSetting?.dkimPrivateKey?.trim()) {
+      const selector = appSetting.dkimSelector.trim()
+      const keyPath = `/etc/pmta/dkim/${selector}.private.pem`
+      await run(ssh, 'mkdir -p /etc/pmta/dkim', log)
+      const keyLocalPath = join(tmpDir, `${selector}.private.pem`)
+      await writeFile(keyLocalPath, appSetting.dkimPrivateKey, 'utf8')
+      await ssh.putFile(keyLocalPath, keyPath)
+      // Matches the permissions PMTA's own rpm sets on a hand-configured
+      // key (pmta:pmta, 0600) — readable only by the user PMTA actually
+      // runs as after it drops root at startup.
+      await ssh.execCommand(`id -u pmta >/dev/null 2>&1 && chown pmta:pmta ${keyPath} && chmod 600 ${keyPath} || chmod 600 ${keyPath}`)
+      dkim = { selector, domain: appSetting.dkimDomain.trim(), keyPath }
+      await log(`Uploaded DKIM private key for selector "${selector}" (domain ${dkim.domain}).`)
+    }
+
     // First pass: resolve every relay vmta's creds so we know the full set
     // of distinct upstream (host, port) targets that need a local stunnel
     // tunnel + rewrite proxy listener — assigned deterministically (sorted,
@@ -1095,7 +1138,7 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
           result.skipped++
           continue
         }
-        await writeFile(join(vmtaFilesDir, `${vmta.name}.conf`), renderVmtaBlock(vmta), 'utf8')
+        await writeFile(join(vmtaFilesDir, `${vmta.name}.conf`), renderVmtaBlock(vmta, undefined, dkim), 'utf8')
         currentNames.add(vmta.name)
         continue
       }

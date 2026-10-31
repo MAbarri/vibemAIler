@@ -13,6 +13,9 @@ export default defineEventHandler(async () => {
     sinkApiToken: settings?.sinkApiToken || '',
     sinkWorkerScriptName: settings?.sinkWorkerScriptName || 'sink',
     sinkWebhookSecret: settings?.sinkWebhookSecret || '',
-    pmtaLicense: settings?.pmtaLicense || ''
+    pmtaLicense: settings?.pmtaLicense || '',
+    dkimSelector: settings?.dkimSelector || '',
+    dkimDomain: settings?.dkimDomain || '',
+    dkimPrivateKey: settings?.dkimPrivateKey || ''
   }
 })

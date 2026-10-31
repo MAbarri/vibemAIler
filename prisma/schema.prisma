@@ -545,6 +545,25 @@ model AppSetting {
   // unlicensed/trial until one is provided.
   pmtaLicense String? @db.Text
 
+  // DKIM signing for `direct`-type VMTAs (see mtaServerInstall.ts's
+  // applyVmtaConfigs). PowerMTA signs per <virtual-mta>, not globally, so
+  // this one account-wide keypair is uploaded to every MTA server and
+  // referenced from every direct VMTA's rendered config — DKIM is per
+  // sending domain, not per IP, so reusing one keypair everywhere is
+  // correct as long as every direct VMTA sends as dkimDomain (or a
+  // subdomain of it). Left empty, direct VMTAs are rendered without any
+  // domain-key/dkim-sign directives at all (PMTA just doesn't sign),
+  // exactly like before this feature existed.
+  //
+  // dkimSelector/dkimDomain correspond to the already-published
+  // `<dkimSelector>._domainkey.<dkimDomain>` DNS TXT record — this app
+  // never generates a new keypair, it only uploads one you already have a
+  // matching public key published for (e.g. the keypair + DNS record
+  // already in place on an existing hand-configured PMTA box).
+  dkimSelector    String?
+  dkimDomain      String?
+  dkimPrivateKey  String? @db.Text
+
   updatedAt DateTime @updatedAt
 
   @@map("app_settings")

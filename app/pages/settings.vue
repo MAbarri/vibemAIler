@@ -12,6 +12,9 @@ interface SettingsData {
   sinkWorkerScriptName: string
   sinkWebhookSecret: string
   pmtaLicense: string
+  dkimSelector: string
+  dkimDomain: string
+  dkimPrivateKey: string
 }
 
 const { data } = await useFetch<SettingsData>('/api/settings')
@@ -29,7 +32,10 @@ const form = reactive<SettingsData>({
   sinkApiToken: '',
   sinkWorkerScriptName: 'sink',
   sinkWebhookSecret: '',
-  pmtaLicense: ''
+  pmtaLicense: '',
+  dkimSelector: '',
+  dkimDomain: '',
+  dkimPrivateKey: ''
 })
 
 watch(data, (d) => {
@@ -274,6 +280,49 @@ async function testSink() {
             class="w-full font-mono"
             :rows="6"
             placeholder="product: PowerMTA&#10;version: ...&#10;licensee: ...&#10;serial: ...&#10;..."
+          />
+        </UFormField>
+      </div>
+    </UCard>
+
+    <UCard>
+      <template #header>
+        <span class="font-medium">DKIM signing (direct VMTAs)</span>
+      </template>
+      <div class="flex flex-col gap-4">
+        <p class="text-sm text-muted">
+          Signs outbound mail from every <strong>direct</strong>-type VMTA on every MTA server
+          (see <NuxtLink
+            to="/mta-servers"
+            class="text-primary hover:underline"
+          >MTA Servers</NuxtLink>) using one account-wide keypair — DKIM is per sending domain,
+          not per IP, so the same key is reused everywhere. Paste the private key you already
+          have a matching <code>&lt;selector&gt;._domainkey.&lt;domain&gt;</code> DNS TXT record
+          published for — this does not generate a new keypair. Leave all three blank to render
+          direct VMTAs without DKIM signing at all (PMTA just won't sign).
+        </p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <UFormField label="Selector">
+            <UInput
+              v-model="form.dkimSelector"
+              class="w-full"
+              placeholder="pmta1"
+            />
+          </UFormField>
+          <UFormField label="Signing domain">
+            <UInput
+              v-model="form.dkimDomain"
+              class="w-full"
+              placeholder="marketing.amazonhomepicks.com"
+            />
+          </UFormField>
+        </div>
+        <UFormField label="Private key (PEM)">
+          <UTextarea
+            v-model="form.dkimPrivateKey"
+            class="w-full font-mono"
+            :rows="8"
+            placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;...&#10;-----END RSA PRIVATE KEY-----"
           />
         </UFormField>
       </div>
