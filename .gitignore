@@ -18,6 +18,20 @@ logs
 .fleet
 .idea
 
+# Stray XDG/telemetry state dirs created by running pnpm/prisma/nuxt as root
+# with HOME pointed at the repo root (confirmed present on the production
+# box) — left untracked, these make `git status --porcelain` look "dirty"
+# forever, which makes scripts/redeploy.sh's dirty-tree check silently skip
+# `git pull` on every single run.
+.config
+.local
+.nuxtrc
+
+# Runtime-uploaded media (real user data, not shipped app code) — never
+# tracked, but was missing from here too, which was also silently
+# contributing to the same "tree always looks dirty" redeploy.sh bug above.
+/media-uploads
+
 # Local env files
 .env
 .env.*

@@ -104,8 +104,18 @@ if [[ -d "$APP_DIR/.git" ]]; then
   # dangerous ownership") unless explicitly told it's fine - expected here
   # since setup.sh chowns this directory to $APP_USER but we run git as root.
   git config --global --add safe.directory "$APP_DIR"
-  if [[ -n "$(git -C "$APP_DIR" status --porcelain 2>/dev/null)" ]]; then
-    warn "Working tree has local changes — skipping 'git pull' so nothing gets clobbered. Pull manually if needed."
+  # --untracked-files=no: only tracked-file edits should block a pull, not
+  # incidental untracked cruft (stray .config/.local/.nuxtrc XDG/telemetry
+  # state dirs from running pnpm/prisma/nuxt as root, media-uploads/ runtime
+  # data, ...). Those used to make this check look "dirty" forever, which
+  # silently skipped `git pull` on every single redeploy once they first
+  # appeared on disk - confirmed live, the box was stuck 2 releases behind
+  # with zero warning (beyond the one log line below, easy to miss in a long
+  # build log) until this was fixed. They're also added to .gitignore now,
+  # but keeping this flag too means any *other* future untracked cruft can
+  # never cause a repeat of the same silent failure.
+  if [[ -n "$(git -C "$APP_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+    warn "Working tree has local changes to TRACKED files — skipping 'git pull' so nothing gets clobbered. Pull manually if needed."
   else
     log "Pulling latest code..."
     git -C "$APP_DIR" pull --ff-only
