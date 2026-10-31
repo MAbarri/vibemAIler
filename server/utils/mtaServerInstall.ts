@@ -32,32 +32,51 @@ RestartSec=2
 WantedBy=multi-user.target
 `
 
-/** systemd drop-in raising the pmta service's open-file-descriptor ceiling
- * so the higher total-max-smtp-in in pmta_smtp_listener.conf is actually
- * usable instead of just shifting the bottleneck to "too many open files".
- * The actual LimitNOFILE value is computed at apply-time (see
- * computeSafeNoFileLimit) — it must never exceed the kernel's fs.nr_open
- * ceiling, or systemd refuses to start the unit at all (this took down a
- * live server once already: LimitNOFILE=2000000 exceeded the default
- * fs.nr_open of 1,048,576, so `systemctl restart pmta` stopped the running
- * process and then failed to start the new one). */
-function buildSystemdLimitsOverride(noFile: number): string {
-  return `[Service]\nLimitNOFILE=${noFile}\n`
+/** systemd drop-in raising both ceilings PowerMTA validates at startup
+ * against total-max-smtp-in (see DEFAULT_TOTAL_MAX_SMTP_IN below) — open
+ * files AND processes. Only LimitNOFILE used to be set here, which is why
+ * a fresh install on a small VPS (2GB RAM/2 CPUs) failed outright with
+ * "Startup error: Insufficient process resources": PowerMTA also refuses
+ * to start unless `ulimit -H -u` (LimitNPROC) clears its own computed
+ * requirement, and that was silently left at the systemd default (7737)
+ * every time. Both values are computed at apply-time (see
+ * computeResourceLimits) — they must never exceed the kernel's fs.nr_open /
+ * kernel.pid_max ceilings, or systemd refuses to start the unit at all
+ * (this took down a live server once already: LimitNOFILE=2000000 exceeded
+ * the default fs.nr_open of 1,048,576, so `systemctl restart pmta` stopped
+ * the running process and then failed to start the new one). */
+function buildSystemdLimitsOverride(noFile: number, nProc: number): string {
+  return `[Service]\nLimitNOFILE=${noFile}\nLimitNPROC=${nProc}\n`
 }
 
-/** Target LimitNOFILE ceiling — comfortably above total-max-smtp-in
- * (1,536,000) for headroom (log files, spool, outbound connections, ...).
- * Only actually used if the kernel's fs.nr_open allows it (see
- * computeSafeNoFileLimit) — otherwise it's clamped down automatically
- * instead of producing a value systemd will refuse to start with. */
-const DESIRED_LIMIT_NOFILE = 2000000
-/** Kept below the raised fs.nr_open as a safety margin. */
+/** PowerMTA derives its own required OS resource ceilings directly from
+ * total-max-smtp-in (pmta_smtp_listener.conf) at startup — confirmed via a
+ * live PMTA 4.0r8 startup log: `total-max-smtp-in 1536000` required
+ * "6,151,379 open files" and "1,537,414 processes" (ratios ~4.004x and
+ * ~1.0009x respectively), and it refuses to start at all if the box's real
+ * ulimits fall short — regardless of whether that many connections would
+ * ever actually happen. The bundled historical default of 1,536,000 assumed
+ * a large dedicated mail server; this app only ever opens one inbound
+ * SMTP-AUTH connection per in-flight send, from one app server, so
+ * DEFAULT_TOTAL_MAX_SMTP_IN is set far lower — comfortably above any
+ * realistic campaign concurrency — so installs work out of the box on
+ * small VPSes too, instead of requiring millions of processes/file
+ * descriptors a 2GB/2-CPU VPS can't safely provide. */
+const DEFAULT_TOTAL_MAX_SMTP_IN = 4000
+/** Ratios PowerMTA uses internally (see comment above), used here in
+ * reverse with headroom to size LimitNOFILE/LimitNPROC so they clear
+ * whatever PowerMTA will actually compute and demand at startup. */
+const NOFILE_PER_SMTP_IN = 4.1
+const NPROC_PER_SMTP_IN = 1.05
+/** Kept below the raised kernel ceilings as a safety margin. */
 const NOFILE_SAFETY_MARGIN = 4096
-/** If the kernel's fs.nr_open is so low that even this floor can't be
- * cleared with the safety margin applied, something is unusual enough
- * about the host that we refuse to proceed rather than silently apply a
- * tiny/pointless limit. */
+const NPROC_SAFETY_MARGIN = 2048
+/** If the kernel's fs.nr_open/kernel.pid_max are so low that even this
+ * floor can't be cleared with the safety margin applied, something is
+ * unusual enough about the host that we refuse to proceed rather than
+ * silently apply a tiny/pointless limit. */
 const NOFILE_MIN_FLOOR = 65536
+const NPROC_MIN_FLOOR = 16384
 
 /** sysctl drop-in backing the same change:
  *  - fs.nr_open: the kernel's actual per-process open-file-descriptor
@@ -68,22 +87,40 @@ const NOFILE_MIN_FLOOR = 65536
  *    actually accepted.
  *  - fs.file-max: the system-wide ceiling on open files across all
  *    processes combined.
+ *  - kernel.pid_max: the kernel-wide ceiling on process/thread IDs — this
+ *    is what systemd's LimitNPROC is ultimately checked against, same
+ *    relationship as fs.nr_open/LimitNOFILE above.
  *  - net.core.somaxconn: the TCP listen backlog, so bursts of inbound
  *    connections don't get dropped/reset at the kernel level before PMTA
  *    even sees them. */
 const PMTA_SYSCTL_OVERRIDE = `fs.nr_open = 4194304
 fs.file-max = 4000000
+kernel.pid_max = 4194304
 net.core.somaxconn = 65535
 `
 
+export interface ResourceLimits {
+  /** The actual total-max-smtp-in to render into pmta_smtp_listener.conf —
+   * equal to DEFAULT_TOTAL_MAX_SMTP_IN unless the host's kernel ceilings
+   * are unusually low, in which case it's clamped down to whatever the box
+   * can actually support (see computeResourceLimits). */
+  totalMaxSmtpIn: number
+  noFile: number
+  nProc: number
+}
+
 /** Uploads the sysctl drop-in, applies it, then reads back the *actual*
- * resulting fs.nr_open (sysctl may be capped by the running kernel/container
- * below what we asked for) and returns a LimitNOFILE value that is
- * guaranteed to be safely under it — never blindly returns
- * DESIRED_LIMIT_NOFILE. Throws instead of returning a value if the host's
- * fs.nr_open turns out too low to clear NOFILE_MIN_FLOOR, so callers never
- * accidentally push a LimitNOFILE that would fail to start the service. */
-async function computeSafeNoFileLimit(ssh: NodeSSH, tmpDir: string, log: LogFn): Promise<number> {
+ * resulting fs.nr_open/kernel.pid_max (sysctl may be capped by the running
+ * kernel/container below what was requested), and returns a
+ * total-max-smtp-in + matching LimitNOFILE/LimitNPROC that are guaranteed
+ * to be safely under them — never blindly returns
+ * DEFAULT_TOTAL_MAX_SMTP_IN's nominal requirement. If even
+ * DEFAULT_TOTAL_MAX_SMTP_IN's requirement can't be met, total-max-smtp-in
+ * itself is scaled down to whatever the host's ceilings actually allow
+ * (never below NOFILE_MIN_FLOOR/NPROC_MIN_FLOOR's implied floor), so a
+ * fresh install can never again fail outright with "Insufficient process
+ * resources" the way it did before this function existed. */
+async function computeResourceLimits(ssh: NodeSSH, tmpDir: string, log: LogFn): Promise<ResourceLimits> {
   const sysctlLocalPath = join(tmpDir, '99-pmta.conf')
   await writeFile(sysctlLocalPath, PMTA_SYSCTL_OVERRIDE, 'utf8')
   await ssh.putFile(sysctlLocalPath, '/etc/sysctl.d/99-pmta.conf')
@@ -94,13 +131,37 @@ async function computeSafeNoFileLimit(ssh: NodeSSH, tmpDir: string, log: LogFn):
   if (!Number.isFinite(nrOpen) || nrOpen <= 0) {
     throw new Error(`Could not read fs.nr_open after applying sysctl (got "${nrOpenResult.stdout.trim() || nrOpenResult.stderr.trim()}")`)
   }
+  const pidMaxResult = await ssh.execCommand('cat /proc/sys/kernel/pid_max')
+  const pidMax = Number.parseInt(pidMaxResult.stdout.trim(), 10)
+  if (!Number.isFinite(pidMax) || pidMax <= 0) {
+    throw new Error(`Could not read kernel.pid_max after applying sysctl (got "${pidMaxResult.stdout.trim() || pidMaxResult.stderr.trim()}")`)
+  }
 
-  const safe = Math.min(DESIRED_LIMIT_NOFILE, nrOpen - NOFILE_SAFETY_MARGIN)
-  if (safe < NOFILE_MIN_FLOOR) {
+  const maxNoFile = nrOpen - NOFILE_SAFETY_MARGIN
+  const maxNProc = pidMax - NPROC_SAFETY_MARGIN
+  if (maxNoFile < NOFILE_MIN_FLOOR) {
     throw new Error(`Kernel fs.nr_open is only ${nrOpen} after applying sysctl — too low to safely raise the connection limit (need at least ${NOFILE_MIN_FLOOR + NOFILE_SAFETY_MARGIN})`)
   }
-  await log(`fs.nr_open is ${nrOpen} — using LimitNOFILE=${safe}.`)
-  return safe
+  if (maxNProc < NPROC_MIN_FLOOR) {
+    throw new Error(`Kernel pid_max is only ${pidMax} after applying sysctl — too low to safely raise the process limit (need at least ${NPROC_MIN_FLOOR + NPROC_SAFETY_MARGIN})`)
+  }
+
+  // The binding constraint is whichever of the two ceilings supports the
+  // smaller total-max-smtp-in once translated back through PowerMTA's own
+  // ratios — clamp the desired default down to that if needed, rather than
+  // ever producing LimitNOFILE/LimitNPROC values PowerMTA would reject.
+  const totalMaxSmtpIn = Math.max(
+    1,
+    Math.min(DEFAULT_TOTAL_MAX_SMTP_IN, Math.floor(maxNoFile / NOFILE_PER_SMTP_IN), Math.floor(maxNProc / NPROC_PER_SMTP_IN))
+  )
+  const noFile = Math.min(maxNoFile, Math.ceil(totalMaxSmtpIn * NOFILE_PER_SMTP_IN))
+  const nProc = Math.min(maxNProc, Math.ceil(totalMaxSmtpIn * NPROC_PER_SMTP_IN))
+
+  if (totalMaxSmtpIn < DEFAULT_TOTAL_MAX_SMTP_IN) {
+    await log(`Warning: this host's kernel ceilings only support total-max-smtp-in=${totalMaxSmtpIn} (wanted ${DEFAULT_TOTAL_MAX_SMTP_IN}).`)
+  }
+  await log(`Using total-max-smtp-in=${totalMaxSmtpIn}, LimitNOFILE=${noFile}, LimitNPROC=${nProc} (fs.nr_open=${nrOpen}, kernel.pid_max=${pidMax}).`)
+  return { totalMaxSmtpIn, noFile, nProc }
 }
 
 type LogFn = (line: string) => Promise<void>
@@ -594,6 +655,15 @@ async function runInstall(serverId: number, controller: InstallController) {
     await appendLog('Uploading base config (/etc/pmta/config)...')
     await ssh.putFile(join(ASSETS_DIR, 'configs', 'config'), '/etc/pmta/config')
 
+    // Computed up front (before rendering pmta_smtp_listener.conf below) so
+    // its total-max-smtp-in and the matching systemd LimitNOFILE/LimitNPROC
+    // override (applied right after this loop) always agree with what this
+    // specific host's kernel ceilings can actually support — see
+    // computeResourceLimits's comment for why this matters (PowerMTA
+    // refuses to start at all otherwise, on small VPSes).
+    checkCancelled()
+    const resourceLimits = await computeResourceLimits(ssh, tmpDir, appendLog)
+
     const paramsDir = join(ASSETS_DIR, 'configs', 'parameters')
     const paramFiles = await readdir(paramsDir)
     for (const file of paramFiles) {
@@ -619,6 +689,9 @@ async function runInstall(serverId: number, controller: InstallController) {
         content = renderTemplate(content, {
           extra_sources: renderExtraSourceBlocks(parseTrustedRelayIps(server.trustedRelayIps))
         })
+      }
+      if (file === 'pmta_smtp_listener.conf') {
+        content = renderTemplate(content, { total_max_smtp_in: String(resourceLimits.totalMaxSmtpIn) })
       }
       const localPath = join(tmpDir, file)
       await writeFile(localPath, content, 'utf8')
@@ -646,20 +719,18 @@ async function runInstall(serverId: number, controller: InstallController) {
       await appendLog('No PMTA license configured in Settings — skipping (PMTA will run unlicensed).')
     }
 
-    // 6.5. Raise the OS-level ceilings backing total-max-smtp-in (set in
-    // pmta_smtp_listener.conf, uploaded above as part of step 4) — without
-    // these, a high total-max-smtp-in just shifts the bottleneck to "too
-    // many open files" or kernel-level connection drops. sysctl (which
-    // raises fs.nr_open, the actual ceiling systemd's LimitNOFILE is
-    // checked against) is applied BEFORE computing/writing the systemd
-    // override, so the LimitNOFILE we pick is always one the kernel will
-    // actually accept. See applySmtpListenerConfig for the standalone
+    // 6.5. Write the systemd override for the LimitNOFILE/LimitNPROC values
+    // computed above (resourceLimits) — without these, the total-max-smtp-in
+    // rendered into pmta_smtp_listener.conf earlier just shifts the
+    // bottleneck to "too many open files"/"too many processes" (or, if left
+    // at this app's old hardcoded 1,536,000 default, fails outright with
+    // "Insufficient process resources" on anything smaller than a huge
+    // dedicated mail server). See applySmtpListenerConfig for the standalone
     // equivalent used to retrofit already-installed servers.
     checkCancelled()
-    const noFileLimit = await computeSafeNoFileLimit(ssh, tmpDir, appendLog)
     await run(ssh, 'mkdir -p /etc/systemd/system/pmta.service.d', appendLog)
     const overrideLocalPath = join(tmpDir, 'override.conf')
-    await writeFile(overrideLocalPath, buildSystemdLimitsOverride(noFileLimit), 'utf8')
+    await writeFile(overrideLocalPath, buildSystemdLimitsOverride(resourceLimits.noFile, resourceLimits.nProc), 'utf8')
     await ssh.putFile(overrideLocalPath, '/etc/systemd/system/pmta.service.d/override.conf')
     await run(ssh, 'systemctl daemon-reload', appendLog)
 
@@ -763,13 +834,13 @@ export async function addTrustedRelayIp(serverId: number, ip: string) {
  * Lightweight counterpart to the full install, same shape as
  * addTrustedRelayIp above: re-renders + re-uploads just
  * pmta_smtp_listener.conf (total-max-smtp-in / smtp-await-slot) plus a
- * safely-computed systemd LimitNOFILE override and sysctl fs.nr_open/
- * fs.file-max/net.core.somaxconn bump, then restarts pmta so the new
- * inbound-connection-slot ceiling actually takes effect — no rpm/dependency
- * work, a few seconds of listener downtime. Used by the "Raise inbound
- * connection limit" fix-flow when a campaign is hitting PMTA's
- * "421 ... out of connection slots" error. Also folded into runInstall()
- * so fresh installs get this from day one.
+ * safely-computed systemd LimitNOFILE/LimitNPROC override and sysctl
+ * fs.nr_open/fs.file-max/kernel.pid_max/net.core.somaxconn bump, then
+ * restarts pmta so the new inbound-connection-slot ceiling actually takes
+ * effect — no rpm/dependency work, a few seconds of listener downtime. Used
+ * by the "Raise inbound connection limit" fix-flow when a campaign is
+ * hitting PMTA's "421 ... out of connection slots" error. Also folded into
+ * runInstall() so fresh installs get this from day one.
  *
  * Backs up the previous override.conf (or notes that none existed) before
  * writing the new one, and if the subsequent restart fails or doesn't come
@@ -777,7 +848,10 @@ export async function addTrustedRelayIp(serverId: number, ip: string) {
  * so a bad push can never leave a previously-working server down — this
  * function used to just throw and leave pmta stopped (LimitNOFILE=2000000
  * exceeded the default fs.nr_open of 1,048,576, so the restart's start half
- * failed and nothing came back up).
+ * failed and nothing came back up; separately, total-max-smtp-in's old
+ * hardcoded 1,536,000 default required ~1.5M processes/~6.15M open files
+ * that small VPSes could never clear no matter how high LimitNOFILE/
+ * LimitNPROC were pushed — see computeResourceLimits).
  */
 export async function applySmtpListenerConfig(serverId: number) {
   if (isInstalling(serverId)) throw new Error('An install is already in progress for this server')
@@ -823,23 +897,26 @@ export async function applySmtpListenerConfig(serverId: number) {
       throw new Error(`${reason}${recoveredOk ? ' (automatically rolled back — pmta is running again with the previous config)' : ' (rollback attempted but pmta may still be down — check it manually via SSH)'}`)
     }
 
-    // sysctl (raising fs.nr_open) is applied BEFORE computing/writing the
-    // systemd override, so whatever LimitNOFILE we pick is guaranteed to be
-    // one the kernel will actually accept.
-    let noFileLimit: number
+    // sysctl (raising fs.nr_open/kernel.pid_max) is applied BEFORE
+    // computing/writing the systemd override, so whatever
+    // LimitNOFILE/LimitNPROC we pick (and the total-max-smtp-in rendered
+    // into the listener conf below) are guaranteed to be ones the kernel
+    // will actually accept.
+    let resourceLimits: ResourceLimits
     try {
-      noFileLimit = await computeSafeNoFileLimit(ssh, tmpDir, noop)
+      resourceLimits = await computeResourceLimits(ssh, tmpDir, noop)
     } catch (err: any) {
-      return await rollback(`could not safely compute a LimitNOFILE value: ${err?.message || String(err)}`)
+      return await rollback(`could not safely compute resource limits: ${err?.message || String(err)}`)
     }
 
     const listenerLocalPath = join(tmpDir, 'pmta_smtp_listener.conf')
-    await writeFile(listenerLocalPath, await readFile(join(ASSETS_DIR, 'configs', 'parameters', 'pmta_smtp_listener.conf'), 'utf8'), 'utf8')
+    const listenerTemplate = await readFile(join(ASSETS_DIR, 'configs', 'parameters', 'pmta_smtp_listener.conf'), 'utf8')
+    await writeFile(listenerLocalPath, renderTemplate(listenerTemplate, { total_max_smtp_in: String(resourceLimits.totalMaxSmtpIn) }), 'utf8')
     await ssh.putFile(listenerLocalPath, '/etc/pmta/parameters/pmta_smtp_listener.conf')
 
     await run(ssh, 'mkdir -p /etc/systemd/system/pmta.service.d', noop)
     const overrideLocalPath = join(tmpDir, 'override.conf')
-    await writeFile(overrideLocalPath, buildSystemdLimitsOverride(noFileLimit), 'utf8')
+    await writeFile(overrideLocalPath, buildSystemdLimitsOverride(resourceLimits.noFile, resourceLimits.nProc), 'utf8')
     await ssh.putFile(overrideLocalPath, '/etc/systemd/system/pmta.service.d/override.conf')
 
     await run(ssh, 'systemctl daemon-reload', noop)
@@ -858,7 +935,7 @@ export async function applySmtpListenerConfig(serverId: number) {
     await prisma.mtaServer.update({
       where: { id: serverId },
       data: {
-        installLog: `${server.installLog}\nApplied raised SMTP inbound connection limits (total-max-smtp-in 1536000, LimitNOFILE ${noFileLimit}) and restarted pmta.`
+        installLog: `${server.installLog}\nApplied SMTP inbound connection limits (total-max-smtp-in ${resourceLimits.totalMaxSmtpIn}, LimitNOFILE ${resourceLimits.noFile}, LimitNPROC ${resourceLimits.nProc}) and restarted pmta.`
       }
     })
   } finally {
