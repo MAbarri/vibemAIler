@@ -414,6 +414,26 @@ model MtaServer {
   // fix-flow when sending through this server from an untrusted app IP.
   trustedRelayIps String @default("") @db.Text
 
+  // Real inbound SMTP-AUTH account for apps (ip-warmup, this app's own
+  // campaign sender, ...) connecting to this PMTA instance over the public
+  // internet — rendered into a <smtp-user>/<source {auth}> block (see
+  // applyVmtaConfigs). This turned out to be required, not optional:
+  // PMTA advertises "AUTH CRAM-MD5" in its EHLO response unconditionally,
+  // regardless of whether any <smtp-user> is actually configured, and
+  // nodemailer (confirmed live) always attempts to authenticate once any
+  // credentials are supplied to it — so a client configured with ANY
+  // smtpUsername/smtpPassword (ip-warmup's IpPool rows always have one,
+  // it's required for a row to be considered sendable) fails outright with
+  // "535 5.7.8 credentials invalid" unless a matching real account exists
+  // here, even though trustedRelayIps alone would otherwise have been
+  // sufficient to allow relaying. One shared account per server (not
+  // per-vmta — inbound auth is unrelated to which VirtualMTA a message
+  // goes out through, that's still controlled entirely by the
+  // X-virtual-MTA header once authenticated).
+  appAuthUsername          String?
+  // AES-encrypted at rest, like sshPassword/relayPassword.
+  appAuthPasswordEncrypted String?
+
   // Incremental-scan bookmark for the PMTA bounce-log poller (see
   // server/utils/pmtaBounceScanner.ts) — only bounce CSV lines from files
   // modified after this timestamp are re-processed on the next scan, so a

@@ -14,6 +14,8 @@ interface MtaServerData {
   createdAt: string
   updatedAt: string
   trustedRelayIps: string
+  appAuthUsername: string | null
+  hasAppAuthPassword: boolean
 }
 
 const route = useRoute()
@@ -298,6 +300,34 @@ async function addTrustedIp() {
     toast.add({ title: 'Failed to add trusted IP', description: err?.data?.statusMessage, color: 'error' })
   } finally {
     addingTrustedIp.value = false
+  }
+}
+
+// ---------- App SMTP-AUTH account ----------
+// Real inbound SMTP-AUTH account for apps connecting to this PMTA
+// instance (see MtaServer.appAuthUsername's doc comment in schema.prisma
+// for why this exists). Saving re-renders/uploads pmta_smtp_users.conf
+// and restarts pmta, same shape as trusted IPs above.
+const authForm = reactive({ username: '', password: '' })
+watch(server, (s) => {
+  if (!s) return
+  authForm.username = s.appAuthUsername || ''
+}, { immediate: true })
+
+const savingAuth = ref(false)
+async function saveAuth() {
+  savingAuth.value = true
+  try {
+    const body: Record<string, unknown> = { appAuthUsername: authForm.username }
+    if (authForm.password.trim()) body.appAuthPassword = authForm.password
+    await $fetch(`/api/mta-servers/${id.value}`, { method: 'PATCH', body })
+    authForm.password = ''
+    toast.add({ title: 'Saved — pmta restarted', color: 'success' })
+    await refresh()
+  } catch (err: any) {
+    toast.add({ title: 'Save failed', description: err?.data?.statusMessage, color: 'error' })
+  } finally {
+    savingAuth.value = false
   }
 }
 
@@ -870,6 +900,45 @@ async function checkPtr(vmta: MtaVmtaData) {
             Add
           </UButton>
         </div>
+      </div>
+    </UCard>
+
+    <UCard v-if="server.status === 'installed'">
+      <template #header>
+        <span class="font-medium">App SMTP-AUTH account</span>
+      </template>
+      <div class="flex flex-col gap-3">
+        <p class="text-sm text-muted">
+          A real inbound SMTP-AUTH account for apps (like ip-warmup) connecting to this PMTA
+          instance's public listener. This is required even if the connecting IP is already
+          trusted above — PMTA advertises AUTH support regardless, and most SMTP clients will
+          always attempt to authenticate once given any credentials, failing outright unless a
+          real account exists here. Use the exact same username/password you configure on the
+          sending side (e.g. an IpPool row's SMTP credentials in ip-warmup).
+        </p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-xl">
+          <UFormField label="Username">
+            <UInput
+              v-model="authForm.username"
+              class="w-full font-mono"
+              placeholder="e.g. ipwarmup-virtvps2"
+            />
+          </UFormField>
+          <UFormField :label="server.hasAppAuthPassword ? 'Password (leave blank to keep current)' : 'Password'">
+            <UInput
+              v-model="authForm.password"
+              type="password"
+              class="w-full font-mono"
+            />
+          </UFormField>
+        </div>
+        <UButton
+          class="self-start"
+          :loading="savingAuth"
+          @click="saveAuth"
+        >
+          Save account
+        </UButton>
       </div>
     </UCard>
 

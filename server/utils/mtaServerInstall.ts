@@ -474,6 +474,36 @@ function renderExtraSourceBlocks(ips: string[]): string {
 </source>`).join('\n\n')
 }
 
+/** Renders a single <smtp-user>/<source {auth}> pair — one real inbound
+ * SMTP-AUTH account for this app to connect with (see
+ * MtaServer.appAuthUsername's doc comment in schema.prisma for why this
+ * exists at all). `{auth}` is PMTA's reserved source name specifically for
+ * this purpose (per its own docs: "if no source for <smtp-user> is
+ * specified, <source {auth}> will be used") — its settings apply to any
+ * connection that successfully authenticates as this user, regardless of
+ * which IP it connects from. process-x-virtual-mta yes here is what lets
+ * the X-virtual-MTA header (see ip-warmup's mailer.ts) actually pick a
+ * VirtualMTA once authenticated — same as the IP-trusted <source> blocks
+ * in pmta_sources.conf already have. */
+function renderSmtpUsersConfig(username: string, password: string): string {
+  return `<smtp-user ${username}>
+    password ${pmtaQuote(password)}
+    source {auth}
+</smtp-user>
+
+<source {auth}>
+    always-allow-relaying yes
+    process-x-virtual-mta yes
+    max-message-size unlimited
+    smtp-service yes
+    allow-mailmerge yes
+    log-connections yes
+    log-commands yes
+    log-data yes
+</source>
+`
+}
+
 /**
  * Self-heals CentOS/CentOS Stream repo files that still point at
  * mirrorlist.centos.org (shut down once each release went EOL — CentOS
@@ -1047,6 +1077,23 @@ export async function applyVmtaConfigs(serverId: number, opts?: { ssh?: NodeSSH,
       await ssh.execCommand(`id -u pmta >/dev/null 2>&1 && chown pmta:pmta ${keyPath} && chmod 600 ${keyPath} || chmod 600 ${keyPath}`)
       dkim = { selector, domain: appSetting.dkimDomain.trim(), keyPath }
       await log(`Uploaded DKIM private key for selector "${selector}" (domain ${dkim.domain}).`)
+    }
+
+    // Real inbound SMTP-AUTH account for this app to connect with (see
+    // MtaServer.appAuthUsername/appAuthPasswordEncrypted's doc comment for
+    // why this is required, not optional, despite trustedRelayIps already
+    // allowing this IP to relay). Only rendered/uploaded when both fields
+    // are set; otherwise no account exists and PMTA will reject any AUTH
+    // attempt as before (clients relying purely on IP-trust, with no
+    // smtpUsername/smtpPassword configured at all, are unaffected either
+    // way since they'd never attempt AUTH in the first place).
+    if (server.appAuthUsername?.trim() && server.appAuthPasswordEncrypted) {
+      const username = server.appAuthUsername.trim()
+      const password = decryptSecret(server.appAuthPasswordEncrypted)
+      const usersConfPath = join(tmpDir, 'pmta_smtp_users.conf')
+      await writeFile(usersConfPath, renderSmtpUsersConfig(username, password), 'utf8')
+      await ssh.putFile(usersConfPath, '/etc/pmta/parameters/pmta_smtp_users.conf')
+      await log(`Uploaded SMTP-AUTH account "${username}".`)
     }
 
     // First pass: resolve every relay vmta's creds so we know the full set
