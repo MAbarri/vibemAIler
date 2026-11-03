@@ -21,6 +21,7 @@ interface Campaign {
   recipientListId: number | null
   status: 'draft' | 'active' | 'archived'
   _count: { sendEvents: number }
+  recipientList: { _count: { recipients: number } } | null
 }
 
 interface AudienceStats {
@@ -37,12 +38,44 @@ interface RecipientList {
 
 const UButton = resolveComponent('UButton')
 const UBadge = resolveComponent('UBadge')
+const UProgress = resolveComponent('UProgress')
 
 const toast = useToast()
 
 const { data: campaigns, refresh: refreshCampaigns, pending } = await useFetch<Campaign[]>('/api/campaigns')
 const { data: audience, refresh: refreshAudience } = await useFetch<AudienceStats>('/api/audience/stats')
 const { data: recipientLists } = await useFetch<RecipientList[]>('/api/recipient-lists')
+
+// ---------- Next automatic batch countdown ----------
+// The dispatch worker checks every 10 minutes (server/lib/worker.ts) - this
+// just surfaces when that next check actually is, ticking down live, so
+// "is it about to send" isn't a total mystery from the UI. Re-fetched
+// periodically (not just once) since a redeploy/restart re-registers the
+// job and shifts its timing.
+const { data: nextRun, refresh: refreshNextRun } = await useFetch<{ nextRunAt: string | null }>('/api/campaigns/next-run')
+const nowTick = ref(Date.now())
+const countdownLabel = computed(() => {
+  if (!nextRun.value?.nextRunAt) return null
+  const ms = new Date(nextRun.value.nextRunAt).getTime() - nowTick.value
+  if (ms <= 0) return 'any moment now'
+  const totalSeconds = Math.floor(ms / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`
+})
+let tickInterval: ReturnType<typeof setInterval> | undefined
+let refreshInterval: ReturnType<typeof setInterval> | undefined
+onMounted(() => {
+  tickInterval = setInterval(() => { nowTick.value = Date.now() }, 1000)
+  refreshInterval = setInterval(() => {
+    refreshNextRun()
+    refreshCampaigns()
+  }, 30_000)
+})
+onUnmounted(() => {
+  clearInterval(tickInterval)
+  clearInterval(refreshInterval)
+})
 
 const statusColor: Record<string, 'neutral' | 'success' | 'warning'> = {
   draft: 'neutral',
@@ -51,6 +84,10 @@ const statusColor: Record<string, 'neutral' | 'success' | 'warning'> = {
 }
 
 const recipientListName = (id: number | null) => recipientLists.value?.find((l) => l.id === id)?.name ?? null
+
+function campaignTotal(campaign: Campaign): number | null {
+  return campaign.recipientListId ? campaign.recipientList?._count.recipients ?? null : null
+}
 
 const sendingId = ref<number | null>(null)
 async function sendBatch(id: number) {
@@ -97,7 +134,17 @@ const columns: TableColumn<Campaign>[] = [
     header: 'Status',
     cell: ({ row }) => h(UBadge, { variant: 'subtle', color: statusColor[row.original.status] }, () => row.original.status),
   },
-  { id: 'sent', header: 'Sent', cell: ({ row }) => row.original._count.sendEvents },
+  { id: 'sent', header: 'Progress', cell: ({ row }) => {
+    const sent = row.original._count.sendEvents
+    const total = campaignTotal(row.original)
+    if (total === null) {
+      return h('span', { class: 'text-sm' }, `${sent} sent`)
+    }
+    return h('div', { class: 'flex items-center gap-2 min-w-32' }, [
+      h(UProgress, { modelValue: sent, max: total, class: 'w-20' }),
+      h('span', { class: 'text-xs text-muted whitespace-nowrap' }, `${sent} / ${total}`),
+    ])
+  } },
   {
     id: 'actions',
     header: '',
@@ -299,7 +346,12 @@ function tierCount(tier: number) {
 
       <UCard>
         <template #header>
-          <h3 class="text-sm font-semibold">Campaigns</h3>
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold">Campaigns</h3>
+            <p v-if="countdownLabel" class="text-xs text-muted">
+              Next automatic batch: <span class="font-medium text-default">{{ countdownLabel }}</span>
+            </p>
+          </div>
         </template>
         <UTable :data="campaigns ?? []" :columns="columns" :loading="pending" class="flex-1" />
         <p v-if="campaigns?.length" class="text-xs text-muted mt-2">
