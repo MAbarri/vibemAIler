@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeAll } from 'vitest'
-import { buildUnsubscribeToken, verifyUnsubscribeToken, buildUnsubscribeUrl, pickVariant, isIpSendable } from './mailer'
+import { buildUnsubscribeToken, verifyUnsubscribeToken, buildUnsubscribeUrl, pickVariant, isIpSendable, personalize } from './mailer'
 
 beforeAll(() => {
   process.env.ENCRYPTION_KEY = 'dGVzdC1rZXktZm9yLXVuaXQtdGVzdHMtMzJieXRlcyE='
@@ -50,6 +50,27 @@ describe('isIpSendable', () => {
     expect(
       isIpSendable({ id: 1, smtpHost: 'h', smtpPort: 2525, smtpUsername: 'u', smtpPasswordEncrypted: 'enc' }),
     ).toBe(true)
+  })
+})
+
+describe('personalize', () => {
+  it('substitutes first_name, falling back to "there" when absent', () => {
+    expect(personalize('Hi {{first_name}}!', 'a@b.com', 'Alice')).toBe('Hi Alice!')
+    expect(personalize('Hi {{ first_name }}!', 'a@b.com', null)).toBe('Hi there!')
+    expect(personalize('Hi {{first_name}}!', 'a@b.com', '   ')).toBe('Hi there!')
+  })
+
+  it('substitutes email', () => {
+    expect(personalize('You are {{email}}', 'a@b.com')).toBe('You are a@b.com')
+  })
+
+  it('substitutes unsubscribe_url when provided, blank when not', () => {
+    expect(personalize('Bye {{unsubscribe_url}}', 'a@b.com', null, 'https://x.test/u')).toBe('Bye https://x.test/u')
+    expect(personalize('Bye {{unsubscribe_url}}', 'a@b.com')).toBe('Bye ')
+  })
+
+  it('is case-insensitive and tolerates internal whitespace in placeholders', () => {
+    expect(personalize('{{ FIRST_NAME }} {{Email}} {{unsubscribe_url}}', 'a@b.com', 'Bo', 'u')).toBe('Bo a@b.com u')
   })
 })
 

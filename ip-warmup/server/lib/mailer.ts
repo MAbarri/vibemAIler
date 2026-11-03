@@ -134,10 +134,11 @@ export function pickVariant(campaign: VariantCampaign, index: number): VariantCo
   }
 }
 
-function personalize(text: string, email: string, firstName?: string | null): string {
+export function personalize(text: string, email: string, firstName?: string | null, unsubscribeUrl?: string): string {
   return text
     .replace(/\{\{\s*first_name\s*\}\}/gi, firstName?.trim() || 'there')
     .replace(/\{\{\s*email\s*\}\}/gi, email)
+    .replace(/\{\{\s*unsubscribe_url\s*\}\}/gi, unsubscribeUrl ?? '')
 }
 
 export interface SendCampaignMailInput {
@@ -188,9 +189,9 @@ export async function sendCampaignMail(input: SendCampaignMailInput): Promise<Se
     from: `"${campaign.fromName}" <${campaign.fromEmail}>`,
     to,
     replyTo: campaign.replyTo || undefined,
-    subject: personalize(variant.subject, to, input.firstName),
-    html: personalize(variant.bodyHtml, to, input.firstName),
-    text: variant.bodyText ? personalize(variant.bodyText, to, input.firstName) : undefined,
+    subject: personalize(variant.subject, to, input.firstName, unsubscribeUrl),
+    html: personalize(variant.bodyHtml, to, input.firstName, unsubscribeUrl),
+    text: variant.bodyText ? personalize(variant.bodyText, to, input.firstName, unsubscribeUrl) : undefined,
     headers: {
       'X-Job': jobId,
       ...(ip.vmtaName ? { 'X-virtual-MTA': ip.vmtaName } : {}),
