@@ -134,4 +134,26 @@ describe('checkDnsbl', () => {
     await checkDnsbl('203.0.113.10')
     expect(resolve4).toHaveBeenCalledWith('10.113.0.203.zen.spamhaus.org')
   })
+
+  it('treats a Spamhaus 127.255.255.x error sentinel as inconclusive, not a hit', async () => {
+    resolve4.mockImplementation(async (query: string) => {
+      if (query.includes('zen.spamhaus.org')) return ['127.255.255.254']
+      throw new Error('ENOTFOUND')
+    })
+    const result = await checkDnsbl('203.0.113.10')
+    expect(result.status).toBe('warn')
+    expect(result.detail).toMatch(/zen\.spamhaus\.org/)
+    expect(result.detail).not.toMatch(/Listed on/)
+  })
+
+  it('still fails on a real Spamhaus hit even when other zones return the error sentinel', async () => {
+    resolve4.mockImplementation(async (query: string) => {
+      if (query.includes('zen.spamhaus.org')) return ['127.0.0.4']
+      if (query.includes('bl.spamcop.net')) return ['127.255.255.254']
+      throw new Error('ENOTFOUND')
+    })
+    const result = await checkDnsbl('203.0.113.10')
+    expect(result.status).toBe('fail')
+    expect(result.detail).toMatch(/zen\.spamhaus\.org/)
+  })
 })

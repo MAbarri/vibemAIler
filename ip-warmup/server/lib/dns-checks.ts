@@ -141,6 +141,25 @@ function errMessage(err: unknown): string {
  */
 const DNSBL_ZONES = ['zen.spamhaus.org', 'bl.spamcop.net', 'b.barracudacentral.org']
 
+/**
+ * Spamhaus reserves the 127.255.255.0/24 range to signal a problem with
+ * the query itself, NOT a real listing - most commonly 127.255.255.254
+ * ("query via public/open resolver", returned because the DNS resolution
+ * ultimately goes out through a public resolver rather than Spamhaus's
+ * officially supported private/recursive setup). See their public
+ * "return codes" documentation. Confirmed live: zen.spamhaus.org returns
+ * exactly 127.255.255.254 for every query made from this app's resolver
+ * chain, both in this sandbox and from the production server itself - so
+ * treating any non-empty response as a hit would make every single IP
+ * this app ever checks register a false Spamhaus "fail" and get
+ * auto-paused, regardless of its real reputation. Any response in this
+ * /24 means "the zone did not actually evaluate this IP" and is treated
+ * as inconclusive (warn), never as a hit.
+ */
+function isSpamhausErrorSentinel(record: string): boolean {
+  return record.startsWith('127.255.255.')
+}
+
 function reverseIpv4(ip: string): string {
   return ip.split('.').reverse().join('.')
 }
@@ -148,11 +167,17 @@ function reverseIpv4(ip: string): string {
 export async function checkDnsbl(ipAddress: string): Promise<CheckResult> {
   const reversed = reverseIpv4(ipAddress)
   const hits: string[] = []
+  const inconclusive: string[] = []
 
   for (const zone of DNSBL_ZONES) {
     try {
       const records = await resolve4(`${reversed}.${zone}`)
-      if (records.length > 0) hits.push(zone)
+      if (records.length === 0) continue
+      if (records.every((r) => isSpamhausErrorSentinel(r))) {
+        inconclusive.push(zone)
+      } else {
+        hits.push(zone)
+      }
     } catch {
       // ENOTFOUND/NXDOMAIN just means "not listed on this zone" - the
       // expected, common case, not a real error.
@@ -161,6 +186,13 @@ export async function checkDnsbl(ipAddress: string): Promise<CheckResult> {
 
   if (hits.length > 0) {
     return { status: 'fail', recordValue: hits.join(', '), detail: `Listed on: ${hits.join(', ')}` }
+  }
+  if (inconclusive.length > 0) {
+    return {
+      status: 'warn',
+      recordValue: null,
+      detail: `Could not be properly checked on: ${inconclusive.join(', ')} (resolver was rejected as public/open) - not treated as a listing`,
+    }
   }
   return { status: 'pass', recordValue: null, detail: `Not listed on ${DNSBL_ZONES.length} checked blocklists (${DNSBL_ZONES.join(', ')})` }
 }
