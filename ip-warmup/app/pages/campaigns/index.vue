@@ -7,9 +7,16 @@ interface Campaign {
   id: number
   name: string
   subject: string
+  subjectVariants: string[]
   fromName: string
   fromEmail: string
   replyTo: string | null
+  bodyHtml: string
+  bodyHtmlVariants: string[]
+  bodyText: string | null
+  bodyTextVariants: string[]
+  listUnsubscribeMailto: string | null
+  listUnsubscribeUrl: string | null
   audienceTier: number
   recipientListId: number | null
   status: 'draft' | 'active' | 'archived'
@@ -96,14 +103,23 @@ const columns: TableColumn<Campaign>[] = [
     header: '',
     meta: { class: { td: 'text-right' } },
     cell: ({ row }) =>
-      h(UButton, {
-        label: 'Send now',
-        size: 'xs',
-        color: 'primary',
-        variant: 'outline',
-        loading: sendingId.value === row.original.id,
-        onClick: () => sendBatch(row.original.id),
-      }),
+      h('div', { class: 'flex justify-end gap-2' }, [
+        h(UButton, {
+          label: 'Edit',
+          size: 'xs',
+          color: 'neutral',
+          variant: 'outline',
+          onClick: () => openEdit(row.original),
+        }),
+        h(UButton, {
+          label: 'Send now',
+          size: 'xs',
+          color: 'primary',
+          variant: 'outline',
+          loading: sendingId.value === row.original.id,
+          onClick: () => sendBatch(row.original.id),
+        }),
+      ]),
   },
 ]
 
@@ -161,6 +177,54 @@ async function onSubmit(event: FormSubmitEvent<Schema>) {
     toast.add({ title: 'Failed to create campaign', description: err?.data?.statusMessage ?? String(err), color: 'error' })
   } finally {
     adding.value = false
+  }
+}
+
+// --- Edit campaign modal ---
+const editOpen = ref(false)
+const editing = ref(false)
+const editId = ref<number | null>(null)
+
+const editSchema = schema.extend({
+  status: z.enum(['draft', 'active', 'archived']),
+})
+type EditSchema = z.output<typeof editSchema>
+
+const editState = reactive<Partial<EditSchema>>({})
+
+function openEdit(campaign: Campaign) {
+  editId.value = campaign.id
+  Object.assign(editState, {
+    name: campaign.name,
+    subject: campaign.subject,
+    subjectVariantsRaw: campaign.subjectVariants.join('\n'),
+    fromName: campaign.fromName,
+    fromEmail: campaign.fromEmail,
+    replyTo: campaign.replyTo ?? '',
+    bodyHtml: campaign.bodyHtml,
+    bodyText: campaign.bodyText ?? '',
+    audienceTier: campaign.audienceTier,
+    recipientListId: campaign.recipientListId,
+    listUnsubscribeMailto: campaign.listUnsubscribeMailto ?? '',
+    status: campaign.status,
+  })
+  editOpen.value = true
+}
+
+async function onEditSubmit(event: FormSubmitEvent<EditSchema>) {
+  if (editId.value === null) return
+  editing.value = true
+  try {
+    const { subjectVariantsRaw, ...rest } = event.data
+    const subjectVariants = (subjectVariantsRaw || '').split('\n').map((s) => s.trim()).filter(Boolean)
+    await $fetch(`/api/campaigns/${editId.value}`, { method: 'PATCH', body: { ...rest, subjectVariants } })
+    toast.add({ title: 'Campaign saved', color: 'success' })
+    editOpen.value = false
+    await refreshCampaigns()
+  } catch (err: any) {
+    toast.add({ title: 'Failed to save campaign', description: err?.data?.statusMessage ?? String(err), color: 'error' })
+  } finally {
+    editing.value = false
   }
 }
 
@@ -295,6 +359,70 @@ function tierCount(tier: number) {
             <div class="flex justify-end gap-2">
               <UButton color="neutral" variant="outline" label="Cancel" @click="addOpen = false" />
               <UButton type="submit" label="Create campaign" :loading="adding" />
+            </div>
+          </UForm>
+        </template>
+      </UModal>
+
+      <UModal v-model:open="editOpen" title="Edit campaign" :ui="{ content: 'max-w-2xl' }">
+        <template #body>
+          <UForm :schema="editSchema" :state="editState" class="space-y-4" @submit="onEditSubmit">
+            <UFormField label="Name" name="name" required>
+              <UInput v-model="editState.name" class="w-full" />
+            </UFormField>
+            <UFormField label="Subject" name="subject" required>
+              <UInput v-model="editState.subject" class="w-full" />
+            </UFormField>
+            <UFormField label="Additional subject variants" name="subjectVariantsRaw" description="One per line - rotated round-robin alongside the primary subject above">
+              <UTextarea v-model="editState.subjectVariantsRaw" :rows="2" class="w-full" />
+            </UFormField>
+            <div class="grid grid-cols-2 gap-4">
+              <UFormField label="From name" name="fromName" required>
+                <UInput v-model="editState.fromName" class="w-full" />
+              </UFormField>
+              <UFormField label="From email" name="fromEmail" required>
+                <UInput v-model="editState.fromEmail" class="w-full" />
+              </UFormField>
+            </div>
+            <UFormField label="Reply-To" name="replyTo" description="A real, monitored mailbox - decoupled from the SMTP login">
+              <UInput v-model="editState.replyTo" placeholder="offers@marketing.amazonhomepicks.com" class="w-full" />
+            </UFormField>
+            <UFormField label="Body (HTML)" name="bodyHtml" required>
+              <UTextarea v-model="editState.bodyHtml" :rows="10" class="w-full font-mono text-sm" placeholder="Supports {{first_name}}, {{email}} and {{unsubscribe_url}} placeholders" />
+            </UFormField>
+            <UFormField label="Body (plain text)" name="bodyText" description="Required for a healthy deliverability score (avoids the image/HTML-only spam signal)">
+              <UTextarea v-model="editState.bodyText" :rows="6" class="w-full font-mono text-sm" />
+            </UFormField>
+            <UFormField label="Recipient list" name="recipientListId" description="Pick a configured list, or leave unset to fall back to engagement-tier targeting">
+              <USelect
+                v-model="editState.recipientListId"
+                :items="[{ label: 'None - use engagement tier below', value: null }, ...(recipientLists ?? []).map((l) => ({ label: `${l.name} (${l._count.recipients})`, value: l.id }))]"
+                value-key="value"
+                class="w-full"
+              />
+            </UFormField>
+            <UFormField v-if="!editState.recipientListId" label="Audience tier" name="audienceTier" description="Sends to this tier and more engaged ones">
+              <USelect
+                v-model="editState.audienceTier"
+                :items="[{ label: 'Tier 1 only (most engaged)', value: 1 }, { label: 'Tier 1-2', value: 2 }, { label: 'Tier 1-3 (everyone)', value: 3 }]"
+                value-key="value"
+                class="w-full"
+              />
+            </UFormField>
+            <UFormField label="List-Unsubscribe mailto" name="listUnsubscribeMailto" description="Required by Gmail/Yahoo for bulk senders - combined with a real one-click unsubscribe link automatically">
+              <UInput v-model="editState.listUnsubscribeMailto" placeholder="unsubscribe@amazonhomepicks.com" class="w-full" />
+            </UFormField>
+            <UFormField label="Status" name="status" description="'draft' and 'active' both send automatically every 10 minutes once they have an audience + sendable IP - 'archived' is the only status that stops it">
+              <USelect
+                v-model="editState.status"
+                :items="[{ label: 'Draft', value: 'draft' }, { label: 'Active', value: 'active' }, { label: 'Archived (stops sending)', value: 'archived' }]"
+                value-key="value"
+                class="w-full"
+              />
+            </UFormField>
+            <div class="flex justify-end gap-2">
+              <UButton color="neutral" variant="outline" label="Cancel" @click="editOpen = false" />
+              <UButton type="submit" label="Save changes" :loading="editing" />
             </div>
           </UForm>
         </template>
