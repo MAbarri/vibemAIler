@@ -19,7 +19,7 @@
  */
 import { ImapFlow } from 'imapflow'
 import { simpleParser } from 'mailparser'
-import type { SeedAccount } from '@prisma/client'
+import type { SeedAccount, PlacementCheck } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { decryptSecret } from '../lib/secrets'
 import { getIntegrationSetting } from '../lib/integration-settings'
@@ -35,7 +35,7 @@ interface ProviderImapConfig {
   spamMailbox: string
 }
 
-const PROVIDER_IMAP: Record<SeedAccount['provider'], ProviderImapConfig> = {
+export const PROVIDER_IMAP: Record<SeedAccount['provider'], ProviderImapConfig> = {
   gmail_workspace: { host: 'imap.gmail.com', port: 993, spamMailbox: '[Gmail]/Spam' },
   // Modern Microsoft 365 / Exchange Online IMAP endpoint - confirm this is
   // still current if seed polling starts failing en masse for Outlook
@@ -50,6 +50,27 @@ export interface SeedPlacementPollSummary {
   recorded: number
   missingRecorded: number
   failedAccounts: number
+}
+
+/**
+ * The actual corrective action behind "report not spam": IMAP-moving a
+ * message out of the Spam/Junk folder into Inbox. Both Gmail and
+ * Microsoft 365 treat this the same as a user clicking "Not Spam"/"Not
+ * Junk" in their web UI - a real input to their reputation/filtering
+ * models, not just a locally-recorded observation. Exported so
+ * server/jobs/spam-backfill.ts can reuse the exact same action for
+ * already-\Seen historical hits the regular unseen-only poll can't reach.
+ */
+export async function reportNotSpam(client: ImapFlow, uid: number, placementCheckId: bigint): Promise<boolean> {
+  try {
+    await client.messageMove(uid, 'INBOX')
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error(`[seed-placement-poll] failed to move spam-folder message (uid ${uid}) to Inbox:`, err)
+    return false
+  }
+  await prisma.placementCheck.update({ where: { id: placementCheckId }, data: { correctedAt: new Date() } })
+  return true
 }
 
 async function pollOneAccount(seed: SeedAccount): Promise<{ checked: number; recorded: number }> {
@@ -113,13 +134,28 @@ async function pollOneAccount(seed: SeedAccount): Promise<{ checked: number; rec
             continue
           }
 
+          let placementCheck: PlacementCheck
           try {
-            await prisma.placementCheck.create({
+            placementCheck = await prisma.placementCheck.create({
               data: { seedAccountId: seed.id, sendEventId: sendEvent.id, folder: mailbox.folder },
             })
             recorded += 1
           } catch {
-            // unique (seedAccountId, sendEventId) violation - already recorded, fine
+            // unique (seedAccountId, sendEventId) violation - already recorded, fetch
+            // the existing row so the correction logic below still has something to check.
+            placementCheck = await prisma.placementCheck.findUniqueOrThrow({
+              where: { seedAccountId_sendEventId: { seedAccountId: seed.id, sendEventId: sendEvent.id } },
+            })
+          }
+
+          // "Report not spam": a recorded placement is just an observation -
+          // this is the actual corrective signal. IMAP-moving a message out
+          // of Spam/Junk into Inbox is treated by both Gmail and Microsoft
+          // 365 the same as a user clicking "Not Spam"/"Not Junk" - a real
+          // input to their reputation models, not a cosmetic change.
+          if (mailbox.folder === 'spam' && !placementCheck.correctedAt) {
+            const corrected = await reportNotSpam(client, uid, placementCheck.id)
+            if (corrected) continue // uid no longer valid in this mailbox - already moved away
           }
 
           await client.messageFlagsAdd(uid, ['\\Seen'])

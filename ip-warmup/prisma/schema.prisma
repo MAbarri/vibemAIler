@@ -342,6 +342,13 @@ model PlacementCheck {
   sendEventId   BigInt?         @map("send_event_id")
   folder        PlacementFolder?
   checkedAt     DateTime        @default(now()) @map("checked_at")
+  /// Set once a spam-folder hit has been actively corrected (IMAP-moved
+  /// out of Spam/Junk into Inbox - the real "Report not spam" signal, not
+  /// just a recorded observation) by server/jobs/seed-placement-poll.ts's
+  /// live poller or server/jobs/spam-backfill.ts's one-time sweep of
+  /// already-\Seen historical hits. Null = not yet corrected (or N/A for
+  /// non-spam folders).
+  correctedAt   DateTime?       @map("corrected_at")
 
   /// One placement result per seed account per probe send - lets
   /// server/jobs/seed-placement-poll.ts upsert/retry idempotently (a

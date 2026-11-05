@@ -108,6 +108,26 @@ async function bulkDeleteSelected() {
   }
 }
 
+const syncingSeedsToRecipientList = ref(false)
+async function syncSeedsToRecipientList() {
+  syncingSeedsToRecipientList.value = true
+  try {
+    const res = await $fetch<{ recipientListId: number; totalSeeds: number; imported: number }>(
+      '/api/seed-accounts/sync-to-recipient-list',
+      { method: 'POST' },
+    )
+    toast.add({
+      title: `Synced ${res.totalSeeds} seed addresses`,
+      description: `${res.imported} newly added to the "Seed Accounts" recipient list.`,
+      color: 'success',
+    })
+  } catch (err: any) {
+    toast.add({ title: 'Sync failed', description: err?.data?.statusMessage ?? String(err), color: 'error' })
+  } finally {
+    syncingSeedsToRecipientList.value = false
+  }
+}
+
 const seedColumns: TableColumn<SeedAccount>[] = [
   {
     id: 'select',
@@ -437,6 +457,15 @@ function connect(slug: string) {
                 :loading="bulkDeleting"
                 @click="bulkDeleteSelected"
               />
+              <UButton
+                label="Sync to recipient list"
+                icon="i-lucide-refresh-cw"
+                size="xs"
+                color="neutral"
+                variant="outline"
+                :loading="syncingSeedsToRecipientList"
+                @click="syncSeedsToRecipientList"
+              />
               <UButton label="Bulk import CSV" icon="i-lucide-upload" size="xs" color="neutral" variant="outline" @click="bulkImportOpen = true" />
               <UButton label="Add one" icon="i-lucide-plus" size="xs" variant="outline" @click="addSeedOpen = true" />
             </div>
@@ -446,6 +475,10 @@ function connect(slug: string) {
         <p class="text-xs text-muted mb-3">
           Receive the independent seed-mailbox probe (server/jobs/seed-probe.ts) on a rotating schedule and report back
           inbox vs. spam placement, feeding the ramp decision engine's seed-spam-placement signal.
+        </p>
+        <p class="text-xs text-muted mb-3">
+          "Sync to recipient list" copies every current seed address into a "Seed Accounts" recipient list (Campaigns
+          page) - a temporary bridge audience while a real opted-in list isn't wired up yet. Safe to re-run anytime.
         </p>
 
         <UInput v-model="seedSearch" icon="i-lucide-search" placeholder="Search by address" class="mb-3 max-w-sm" @update:model-value="seedPage = 1" />
