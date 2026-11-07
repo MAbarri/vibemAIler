@@ -17,6 +17,11 @@ const KNOWN_KEYS = [
   { key: 'seed_probe_from_email', label: 'Seed probe - From email', isSecret: false },
   { key: 'seed_probe_sample_size', label: 'Seed probe - sample size per cycle (default 50)', isSecret: false },
   { key: 'seed_poll_concurrency', label: 'Seed placement poll - concurrent IMAP connections (default 15)', isSecret: false },
+  {
+    key: 'seed_spam_correction_grace_minutes',
+    label: 'Seed spam placement - grace period before an uncorrected spam hit counts toward pausing (minutes, default 60)',
+    isSecret: false,
+  },
 ] as const
 
 export default defineEventHandler(async () => {

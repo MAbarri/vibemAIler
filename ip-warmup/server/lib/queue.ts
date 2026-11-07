@@ -38,3 +38,9 @@ export const campaignDispatchQueue = new Queue('campaign-dispatch', { connection
 
 /** Polls Google Postmaster Tools / Microsoft SNDS / JMRP mailbox on a schedule. */
 export const reputationPollQueue = new Queue('reputation-poll', { connection: redisConnection })
+
+/** Re-runs SPF/DKIM/DMARC/PTR/blacklist checks for all domains/IPs on a
+ *  schedule (server/jobs/dns-health.ts) - previously manual-button-only,
+ *  which let a single stale/bad DnsCheckRun row sit indefinitely and keep
+ *  being read as current by the ramp-scheduler's blacklistHit signal. */
+export const dnsHealthQueue = new Queue('dns-health', { connection: redisConnection })

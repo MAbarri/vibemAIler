@@ -3,7 +3,10 @@ import { computeDailyTarget } from '../lib/ramp-schedule'
 import { loadRampConfig, type ResolvedRampConfig } from '../lib/ramp-settings'
 import { evaluateHealth, type HealthMetrics, type Action } from '../lib/decision-engine'
 import { utcDayStart, utcDayAfter } from '../lib/date'
+import { getIntegrationSetting } from '../lib/integration-settings'
 import type { IspGroup, IpStatus } from '@prisma/client'
+
+const DEFAULT_SPAM_CORRECTION_GRACE_MINUTES = 60
 
 /**
  * Seeds TODAY's warmup_state row (not tomorrow's - see applyDecision,
@@ -47,6 +50,10 @@ export async function computeHealthMetrics(
 ): Promise<HealthMetrics> {
   const since = new Date(Date.now() - windowHours * 60 * 60 * 1000)
 
+  const graceMinutesRaw = await getIntegrationSetting('seed_spam_correction_grace_minutes')
+  const graceMinutes = Math.max(0, Number(graceMinutesRaw) || DEFAULT_SPAM_CORRECTION_GRACE_MINUTES)
+  const graceCutoff = new Date(Date.now() - graceMinutes * 60 * 1000)
+
   const ip = await prisma.ipPool.findUniqueOrThrow({ where: { id: ipId } })
 
   const [sent, hardBounces, softBounces, spamtrapHits, complaints, blacklistCheck, sndsCheck, postmasterMetric, spamPlacements] =
@@ -74,8 +81,19 @@ export async function computeHealthMetrics(
       prisma.postmasterMetric.findFirst({ orderBy: { checkedAt: 'desc' } }),
       // Seed inbox-placement checks (server/jobs/seed-placement-poll.ts)
       // that landed in spam, for sends made through this IP in the window.
+      // Only counts placements still *uncorrected* after a grace period
+      // (default 60min, tunable via seed_spam_correction_grace_minutes) -
+      // server/jobs/seed-placement-poll.ts's reportNotSpam() corrects
+      // nearly all of these within one 20min poll cycle, so a healthy
+      // correction pipeline shouldn't itself trip this signal; it still
+      // catches the case where correction is failing/falling behind.
       prisma.placementCheck.findMany({
-        where: { folder: 'spam', checkedAt: { gte: since }, sendEvent: { ipId } },
+        where: {
+          folder: 'spam',
+          checkedAt: { gte: since, lte: graceCutoff },
+          correctedAt: null,
+          sendEvent: { ipId },
+        },
         select: { seedAccountId: true },
       }),
     ])

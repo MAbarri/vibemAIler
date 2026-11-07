@@ -13,6 +13,7 @@ import {
   reputationPollQueue,
   seedProbeQueue,
   seedPollQueue,
+  dnsHealthQueue,
 } from './queue'
 import { prisma } from './prisma'
 import { planNextDay } from '../jobs/ramp-scheduler'
@@ -20,6 +21,7 @@ import { dispatchCampaignBatch } from '../jobs/campaign-dispatch'
 import { pollReputationSignals } from './reputation-poll'
 import { runSeedProbe } from '../jobs/seed-probe'
 import { pollSeedPlacements } from '../jobs/seed-placement-poll'
+import { runDnsHealthChecks } from '../jobs/dns-health'
 
 const globalForWorkers = globalThis as unknown as { ipWarmupWorkersStarted?: boolean }
 
@@ -64,6 +66,7 @@ export async function startWorkers() {
   new Worker('reputation-poll', pollReputationSignals, { connection: redisConnection })
   new Worker('seed-probe', runSeedProbe, { connection: redisConnection })
   new Worker('seed-poll', pollSeedPlacements, { connection: redisConnection })
+  new Worker('dns-health', runDnsHealthChecks, { connection: redisConnection })
 
   // Repeat registration is idempotent (BullMQ keys repeatable jobs by name +
   // pattern/every, so re-adding the same one on every process start is a no-op).
@@ -75,4 +78,7 @@ export async function startWorkers() {
   await seedProbeQueue.add('periodic', {}, { repeat: { every: 4 * 60 * 60 * 1000 } })
   // Offset after probe sends to give mail time to land before checking.
   await seedPollQueue.add('periodic', {}, { repeat: { every: 20 * 60 * 1000 } })
+  // Keeps the ramp-scheduler's blacklistHit signal from reading a stale
+  // reading indefinitely (previously manual-button-only - see dns-health.ts).
+  await dnsHealthQueue.add('periodic', {}, { repeat: { every: 4 * 60 * 60 * 1000 } })
 }
