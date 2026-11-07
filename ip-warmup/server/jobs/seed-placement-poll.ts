@@ -1,7 +1,10 @@
 /**
- * Placement-check poller: for each seed account that's had a probe send
- * recently, connects via IMAP and checks whether the matching message
- * landed in Inbox or Spam/Junk (or never visibly arrived at all).
+ * Placement-check poller: for each seed account that's had *any* recent
+ * send (a seed-probe test message OR a real campaign sent to the "Seed
+ * Accounts" recipient list - server/api/seed-accounts/sync-to-recipient-
+ * list.post.ts) still awaiting a result, connects via IMAP and checks
+ * whether the matching message landed in Inbox or Spam/Junk (or never
+ * visibly arrived at all).
  *
  * Unlike server/lib/jmrp-poll.ts (one mailbox, sequential), this can't be
  * a single sequential loop at seed-account scale - thousands of mailboxes
@@ -11,11 +14,14 @@
  * how many IMAP connections run *concurrently* (server/lib/concurrency.ts),
  * tunable via the `seed_poll_concurrency` integration setting.
  *
- * Only polls seed accounts probed within the last `RECENT_PROBE_WINDOW_MS`
- * - polling all ~4,000 mailboxes every cycle regardless of whether they
- * were ever sent anything would be a large, mostly-pointless cost (most
- * won't have a new message to find). Seeds are naturally rotated through
- * by server/jobs/seed-probe.ts, so this follows the same rotating window.
+ * Which accounts to even bother polling is driven by SendEvent rows, not
+ * SeedAccount.lastProbedAt - that field is only touched by
+ * server/jobs/seed-probe.ts's own rotation, so selecting on it originally
+ * meant campaign sends to the seed pool were invisible to this poller
+ * entirely (no IMAP check ever attempted, not even "missing" - just
+ * silently never looked at). Selecting on "has an unresolved SendEvent in
+ * the recent window" instead covers both sources, since both create a
+ * SendEvent row the same way (server/lib/mailer.ts's sendCampaignMail).
  */
 import { ImapFlow } from 'imapflow'
 import { simpleParser } from 'mailparser'
@@ -26,7 +32,7 @@ import { getIntegrationSetting } from '../lib/integration-settings'
 import { mapWithConcurrency } from '../lib/concurrency'
 
 const DEFAULT_CONCURRENCY = 15
-const RECENT_PROBE_WINDOW_MS = 48 * 60 * 60 * 1000 // 48h
+const RECENT_SEND_WINDOW_MS = 48 * 60 * 60 * 1000 // 48h
 const MISSING_TIMEOUT_MS = 2 * 60 * 60 * 1000 // 2h
 
 interface ProviderImapConfig {
@@ -172,9 +178,10 @@ async function pollOneAccount(seed: SeedAccount): Promise<{ checked: number; rec
 }
 
 /**
- * For this seed's probe sends old enough that a placement result should
- * have shown up by now but didn't - record `missing` (message never
- * visibly arrived in Inbox or Spam), a meaningful signal on its own.
+ * For this seed's sends (probe or real campaign) old enough that a
+ * placement result should have shown up by now but didn't - record
+ * `missing` (message never visibly arrived in Inbox or Spam), a
+ * meaningful signal on its own.
  */
 async function recordMissingForAccount(seed: SeedAccount): Promise<number> {
   const cutoff = new Date(Date.now() - MISSING_TIMEOUT_MS)
@@ -182,7 +189,6 @@ async function recordMissingForAccount(seed: SeedAccount): Promise<number> {
   const unresolved = await prisma.sendEvent.findMany({
     where: {
       recipient: seed.address,
-      campaignId: null,
       sentAt: { lt: cutoff },
       placementChecks: { none: {} },
     },
@@ -215,10 +221,17 @@ export async function pollSeedPlacements(): Promise<SeedPlacementPollSummary> {
   const concurrencyRaw = await getIntegrationSetting('seed_poll_concurrency')
   const concurrency = Math.max(1, Number(concurrencyRaw) || DEFAULT_CONCURRENCY)
 
+  const since = new Date(Date.now() - RECENT_SEND_WINDOW_MS)
+  const pendingRecipients = await prisma.sendEvent.findMany({
+    where: { sentAt: { gte: since }, placementChecks: { none: {} } },
+    select: { recipient: true },
+    distinct: ['recipient'],
+  })
+
   const seeds = await prisma.seedAccount.findMany({
     where: {
       encryptedSecret: { not: null },
-      lastProbedAt: { gte: new Date(Date.now() - RECENT_PROBE_WINDOW_MS) },
+      address: { in: pendingRecipients.map((r) => r.recipient) },
     },
   })
 
