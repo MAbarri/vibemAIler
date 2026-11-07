@@ -108,8 +108,16 @@ async function pollOneAccount(seed: SeedAccount): Promise<{ checked: number; rec
       let lock
       try {
         lock = await client.getMailboxLock(mailbox.name)
-      } catch {
-        continue // folder doesn't exist under this name for this account - skip it
+      } catch (err) {
+        // Most commonly "folder doesn't exist under this name for this
+        // account" (benign, expected for some accounts) - but this swallowed
+        // real errors (e.g. transient throttling under concurrent IMAP
+        // sessions) just as silently, with zero visibility. Logging makes
+        // that distinguishable after the fact instead of a mailbox quietly
+        // never getting checked with no trace of why.
+        // eslint-disable-next-line no-console
+        console.error(`[seed-placement-poll] could not open mailbox "${mailbox.name}" for ${seed.address}:`, err)
+        continue
       }
 
       try {
