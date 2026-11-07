@@ -1,4 +1,18 @@
 <script setup lang="ts">
+import { Line } from 'vue-chartjs'
+import {
+  Chart as ChartJS,
+  CategoryScale,
+  LinearScale,
+  PointElement,
+  LineElement,
+  Title,
+  Tooltip,
+  Legend,
+} from 'chart.js'
+
+ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend)
+
 interface DashboardSummary {
   totalIps: number
   statusCounts: Record<string, number>
@@ -16,7 +30,23 @@ interface DashboardSummary {
   }>
 }
 
+interface SendingHistory {
+  range: string
+  bucketUnit: 'hour' | 'day'
+  labels: string[]
+  sent: number[]
+  inbox: number[]
+  spam: number[]
+}
+
+interface IpOption {
+  id: number
+  ipAddress: string
+  hostname: string
+}
+
 const { data: summary, pending, refresh } = await useFetch<DashboardSummary>('/api/dashboard/summary')
+const { data: ips } = await useFetch<IpOption[]>('/api/ip-pool')
 
 const actionColor: Record<string, 'success' | 'warning' | 'error' | 'neutral'> = {
   advance: 'success',
@@ -28,6 +58,52 @@ const actionColor: Record<string, 'success' | 'warning' | 'error' | 'neutral'> =
 function formatNumber(n: number) {
   return new Intl.NumberFormat('en-US').format(n)
 }
+
+// ---------- Sending history chart ----------
+const rangeOptions = [
+  { label: '1D', value: '1d' },
+  { label: '3D', value: '3d' },
+  { label: '1W', value: '7d' },
+  { label: '1M', value: '30d' },
+  { label: 'All', value: 'all' },
+]
+const selectedRange = ref('7d')
+const selectedIpId = ref<number | null>(null)
+
+const ipFilterItems = computed(() => [
+  { label: 'All IPs', value: null },
+  ...(ips.value ?? []).map((ip) => ({ label: `${ip.hostname} (${ip.ipAddress})`, value: ip.id })),
+])
+
+const {
+  data: sendingHistory,
+  pending: historyPending,
+  refresh: refreshHistory,
+} = await useFetch<SendingHistory>('/api/dashboard/sending-history', {
+  query: computed(() => ({ range: selectedRange.value, ipId: selectedIpId.value ?? undefined })),
+})
+
+function formatBucketLabel(iso: string, unit: 'hour' | 'day'): string {
+  const date = new Date(iso)
+  return unit === 'hour'
+    ? new Intl.DateTimeFormat('en-US', { hour: 'numeric', timeZone: 'UTC' }).format(date)
+    : new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(date)
+}
+
+const sendingHistoryChartData = computed(() => {
+  const h = sendingHistory.value
+  const labels = (h?.labels ?? []).map((l) => formatBucketLabel(l, h?.bucketUnit ?? 'day'))
+  return {
+    labels,
+    datasets: [
+      { label: 'Sent', data: h?.sent ?? [], borderColor: '#60a5fa', tension: 0.3 },
+      { label: 'Inbox', data: h?.inbox ?? [], borderColor: '#34d399', tension: 0.3 },
+      { label: 'Spam', data: h?.spam ?? [], borderColor: '#f87171', tension: 0.3 },
+    ],
+  }
+})
+
+const sendingHistoryChartOptions = { responsive: true, maintainAspectRatio: false }
 </script>
 
 <template>
@@ -89,6 +165,42 @@ function formatNumber(n: number) {
 
       <UCard>
         <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold">Sending history</h3>
+            <div class="flex items-center gap-2">
+              <USelect
+                v-model="selectedIpId"
+                :items="ipFilterItems"
+                value-key="value"
+                class="w-48"
+              />
+              <UButtonGroup>
+                <UButton
+                  v-for="opt in rangeOptions"
+                  :key="opt.value"
+                  :label="opt.label"
+                  size="xs"
+                  :color="selectedRange === opt.value ? 'primary' : 'neutral'"
+                  :variant="selectedRange === opt.value ? 'solid' : 'outline'"
+                  @click="selectedRange = opt.value"
+                />
+              </UButtonGroup>
+            </div>
+          </div>
+        </template>
+
+        <div class="h-64">
+          <Line v-if="!historyPending" :data="sendingHistoryChartData" :options="sendingHistoryChartOptions" />
+        </div>
+        <p class="text-xs text-muted mt-2">
+          Inbox/Spam only reflect sends to seed accounts (the only mailboxes with IMAP visibility into placement) -
+          once a real subscriber list is the majority of volume, Sent will run well ahead of Inbox + Spam for the
+          same period. That's expected, not missing data.
+        </p>
+      </UCard>
+
+      <UCard>
+        <template #header>
           <h3 class="text-sm font-semibold">Alerts & decisions</h3>
         </template>
 
@@ -115,3 +227,4 @@ function formatNumber(n: number) {
     </template>
   </UDashboardPanel>
 </template>
+
