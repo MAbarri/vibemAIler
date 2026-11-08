@@ -34,6 +34,27 @@ interface RampConfig {
   ispSplit: { gmail: number; outlook: number; other: number }
 }
 
+interface DecisionSettings {
+  spamtrapEnabled: boolean
+  blacklistEnabled: boolean
+  sndsEnabled: boolean
+  seedSpamWarningEnabled: boolean
+  seedSpamPauseEnabled: boolean
+  complaintRateEnabled: boolean
+  hardBounceRateEnabled: boolean
+  softBounceRateEnabled: boolean
+  gmailSpamRateEnabled: boolean
+  complaintRateWarning: number
+  complaintRateCritical: number
+  hardBounceRateWarning: number
+  hardBounceRateCritical: number
+  softBounceRateWarning: number
+  gmailSpamRateWarning: number
+  gmailSpamRateCritical: number
+  seedSpamRepeatedThreshold: number
+  seedSpamCorrectionGraceMinutes: number
+}
+
 interface OAuthStatus {
   provider: string
   connected: boolean
@@ -63,6 +84,7 @@ const {
 
 const { data: settings, refresh: refreshSettings } = await useFetch<IntegrationSetting[]>('/api/integration-settings')
 const { data: rampConfig, refresh: refreshRampConfig } = await useFetch<RampConfig>('/api/ramp-settings')
+const { data: decisionSettingsData, refresh: refreshDecisionSettings } = await useFetch<DecisionSettings>('/api/decision-settings')
 const { data: postmasterStatus, refresh: refreshPostmasterStatus } = await useFetch<OAuthStatus>('/api/oauth/google-postmaster/status')
 const { data: sndsStatus, refresh: refreshSndsStatus } = await useFetch<OAuthStatus>('/api/oauth/microsoft-snds/status')
 
@@ -315,6 +337,84 @@ async function saveRampCurve() {
   }
 }
 
+// --- Pause & Freeze Triggers (decision engine) ---
+// Rate thresholds are edited as percentages (e.g. "0.10" meaning 0.10%)
+// for readability - converted to/from the underlying fraction (0.0010) at
+// the fetch/save boundary.
+const triggerToggles = reactive({
+  spamtrapEnabled: true,
+  blacklistEnabled: true,
+  sndsEnabled: true,
+  seedSpamWarningEnabled: true,
+  seedSpamPauseEnabled: true,
+  complaintRateEnabled: true,
+  hardBounceRateEnabled: true,
+  softBounceRateEnabled: true,
+  gmailSpamRateEnabled: true,
+})
+const complaintRateWarningPct = ref(0.10)
+const complaintRateCriticalPct = ref(0.30)
+const hardBounceRateWarningPct = ref(2)
+const hardBounceRateCriticalPct = ref(5)
+const softBounceRateWarningPct = ref(10)
+const gmailSpamRateWarningPct = ref(0.08)
+const gmailSpamRateCriticalPct = ref(0.10)
+const seedSpamRepeatedThreshold = ref(2)
+const seedSpamCorrectionGraceMinutes = ref(60)
+const savingDecisionSettings = ref(false)
+
+watchEffect(() => {
+  const d = decisionSettingsData.value
+  if (!d) return
+  Object.assign(triggerToggles, {
+    spamtrapEnabled: d.spamtrapEnabled,
+    blacklistEnabled: d.blacklistEnabled,
+    sndsEnabled: d.sndsEnabled,
+    seedSpamWarningEnabled: d.seedSpamWarningEnabled,
+    seedSpamPauseEnabled: d.seedSpamPauseEnabled,
+    complaintRateEnabled: d.complaintRateEnabled,
+    hardBounceRateEnabled: d.hardBounceRateEnabled,
+    softBounceRateEnabled: d.softBounceRateEnabled,
+    gmailSpamRateEnabled: d.gmailSpamRateEnabled,
+  })
+  complaintRateWarningPct.value = d.complaintRateWarning * 100
+  complaintRateCriticalPct.value = d.complaintRateCritical * 100
+  hardBounceRateWarningPct.value = d.hardBounceRateWarning * 100
+  hardBounceRateCriticalPct.value = d.hardBounceRateCritical * 100
+  softBounceRateWarningPct.value = d.softBounceRateWarning * 100
+  gmailSpamRateWarningPct.value = d.gmailSpamRateWarning * 100
+  gmailSpamRateCriticalPct.value = d.gmailSpamRateCritical * 100
+  seedSpamRepeatedThreshold.value = d.seedSpamRepeatedThreshold
+  seedSpamCorrectionGraceMinutes.value = d.seedSpamCorrectionGraceMinutes
+})
+
+async function saveDecisionSettings() {
+  savingDecisionSettings.value = true
+  try {
+    await $fetch('/api/decision-settings', {
+      method: 'POST',
+      body: {
+        ...triggerToggles,
+        complaintRateWarning: complaintRateWarningPct.value / 100,
+        complaintRateCritical: complaintRateCriticalPct.value / 100,
+        hardBounceRateWarning: hardBounceRateWarningPct.value / 100,
+        hardBounceRateCritical: hardBounceRateCriticalPct.value / 100,
+        softBounceRateWarning: softBounceRateWarningPct.value / 100,
+        gmailSpamRateWarning: gmailSpamRateWarningPct.value / 100,
+        gmailSpamRateCritical: gmailSpamRateCriticalPct.value / 100,
+        seedSpamRepeatedThreshold: seedSpamRepeatedThreshold.value,
+        seedSpamCorrectionGraceMinutes: seedSpamCorrectionGraceMinutes.value,
+      },
+    })
+    toast.add({ title: 'Pause & freeze triggers saved', color: 'success' })
+    await refreshDecisionSettings()
+  } catch (err: any) {
+    toast.add({ title: 'Failed to save', description: err?.data?.statusMessage ?? String(err), color: 'error' })
+  } finally {
+    savingDecisionSettings.value = false
+  }
+}
+
 // --- Reputation API OAuth connections ---
 const oauthClientInputs = reactive<Record<string, { clientId: string; clientSecret: string }>>({
   'google-postmaster': { clientId: '', clientSecret: '' },
@@ -396,6 +496,128 @@ function connect(slug: string) {
         </p>
         <div class="flex justify-end mt-3">
           <UButton label="Save ramp curve" :loading="savingRamp" @click="saveRampCurve" />
+        </div>
+      </UCard>
+
+      <UCard>
+        <template #header>
+          <h3 class="text-sm font-semibold">Pause & freeze triggers</h3>
+        </template>
+        <p class="text-xs text-muted mb-4">
+          Every signal the automatic ramp-scheduler (runs daily at 00:05 UTC) can act on - toggle any of them off to
+          stop that signal from ever pausing/freezing/rolling back an IP, and tune the thresholds that trigger the
+          rest. Disabling a trigger doesn't erase its history, just stops it from affecting future decisions.
+        </p>
+
+        <div class="space-y-4">
+          <div class="flex items-center justify-between py-2 border-b border-default">
+            <div>
+              <p class="text-sm font-medium">Spamtrap-pattern bounce</p>
+              <p class="text-xs text-muted">Pauses immediately on any hit - no threshold.</p>
+            </div>
+            <USwitch v-model="triggerToggles.spamtrapEnabled" />
+          </div>
+
+          <div class="flex items-center justify-between py-2 border-b border-default">
+            <div>
+              <p class="text-sm font-medium">Blacklist (DNSBL) hit</p>
+              <p class="text-xs text-muted">Pauses immediately on a real listing - no threshold.</p>
+            </div>
+            <USwitch v-model="triggerToggles.blacklistEnabled" />
+          </div>
+
+          <div class="flex items-center justify-between py-2 border-b border-default">
+            <div>
+              <p class="text-sm font-medium">Microsoft SNDS status</p>
+              <p class="text-xs text-muted">Yellow freezes, red pauses immediately.</p>
+            </div>
+            <USwitch v-model="triggerToggles.sndsEnabled" />
+          </div>
+
+          <div class="flex items-center justify-between py-2 border-b border-default">
+            <div>
+              <p class="text-sm font-medium">Seed spam placement - single seed (freeze)</p>
+              <p class="text-xs text-muted">Any one seed landing in spam this window.</p>
+            </div>
+            <USwitch v-model="triggerToggles.seedSpamWarningEnabled" />
+          </div>
+
+          <div class="py-2 border-b border-default">
+            <div class="flex items-center justify-between">
+              <div>
+                <p class="text-sm font-medium">Seed spam placement - repeated (pause)</p>
+                <p class="text-xs text-muted">The trigger that's been auto-pausing IPs - tune it below instead of just disabling it.</p>
+              </div>
+              <USwitch v-model="triggerToggles.seedSpamPauseEnabled" />
+            </div>
+            <div class="grid grid-cols-2 gap-3 mt-3">
+              <UFormField label="Distinct seeds required" description="Was hardcoded >= 2">
+                <UInput v-model.number="seedSpamRepeatedThreshold" type="number" :min="1" class="w-full" />
+              </UFormField>
+              <UFormField label="Correction grace period (minutes)" description="Uncorrected spam hits younger than this don't count">
+                <UInput v-model.number="seedSpamCorrectionGraceMinutes" type="number" :min="0" class="w-full" />
+              </UFormField>
+            </div>
+          </div>
+
+          <div class="py-2 border-b border-default">
+            <div class="flex items-center justify-between">
+              <p class="text-sm font-medium">Complaint rate</p>
+              <USwitch v-model="triggerToggles.complaintRateEnabled" />
+            </div>
+            <div class="grid grid-cols-2 gap-3 mt-3">
+              <UFormField label="Warning % (freeze)">
+                <UInput v-model.number="complaintRateWarningPct" type="number" step="0.01" :min="0" class="w-full" />
+              </UFormField>
+              <UFormField label="Critical % (rollback 50%)">
+                <UInput v-model.number="complaintRateCriticalPct" type="number" step="0.01" :min="0" class="w-full" />
+              </UFormField>
+            </div>
+          </div>
+
+          <div class="py-2 border-b border-default">
+            <div class="flex items-center justify-between">
+              <p class="text-sm font-medium">Hard bounce rate</p>
+              <USwitch v-model="triggerToggles.hardBounceRateEnabled" />
+            </div>
+            <div class="grid grid-cols-2 gap-3 mt-3">
+              <UFormField label="Warning % (freeze)">
+                <UInput v-model.number="hardBounceRateWarningPct" type="number" step="0.1" :min="0" class="w-full" />
+              </UFormField>
+              <UFormField label="Critical % (rollback 50%)">
+                <UInput v-model.number="hardBounceRateCriticalPct" type="number" step="0.1" :min="0" class="w-full" />
+              </UFormField>
+            </div>
+          </div>
+
+          <div class="py-2 border-b border-default">
+            <div class="flex items-center justify-between">
+              <p class="text-sm font-medium">Soft bounce / deferral rate</p>
+              <USwitch v-model="triggerToggles.softBounceRateEnabled" />
+            </div>
+            <UFormField label="Warning % (freeze)" class="mt-3 max-w-xs">
+              <UInput v-model.number="softBounceRateWarningPct" type="number" step="0.1" :min="0" class="w-full" />
+            </UFormField>
+          </div>
+
+          <div class="py-2">
+            <div class="flex items-center justify-between">
+              <p class="text-sm font-medium">Gmail Postmaster spam rate</p>
+              <USwitch v-model="triggerToggles.gmailSpamRateEnabled" />
+            </div>
+            <div class="grid grid-cols-2 gap-3 mt-3">
+              <UFormField label="Warning % (freeze)">
+                <UInput v-model.number="gmailSpamRateWarningPct" type="number" step="0.01" :min="0" class="w-full" />
+              </UFormField>
+              <UFormField label="Critical % (rollback 50%)">
+                <UInput v-model.number="gmailSpamRateCriticalPct" type="number" step="0.01" :min="0" class="w-full" />
+              </UFormField>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex justify-end mt-4">
+          <UButton label="Save pause & freeze triggers" :loading="savingDecisionSettings" @click="saveDecisionSettings" />
         </div>
       </UCard>
 

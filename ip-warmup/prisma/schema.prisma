@@ -234,6 +234,53 @@ model RampSettings {
   @@map("ramp_settings")
 }
 
+/// Singleton (id always 1) - every pause/freeze/rollback trigger the
+/// decision engine (server/lib/decision-engine.ts) evaluates, individually
+/// switchable and tunable from Settings. Added after the ramp-scheduler
+/// kept auto-pausing IPs on signals the user wanted more control over
+/// (e.g. seed spam placement) - previously these were hardcoded constants
+/// with no way to disable or retune a single trigger without a code change.
+model DecisionEngineSettings {
+  id Int @id @default(1)
+
+  spamtrapEnabled        Boolean @default(true) @map("spamtrap_enabled")
+  blacklistEnabled       Boolean @default(true) @map("blacklist_enabled")
+  sndsEnabled            Boolean @default(true) @map("snds_enabled")
+  /// Single seed landing in spam this window - warning-level (freeze) only.
+  seedSpamWarningEnabled Boolean @default(true) @map("seed_spam_warning_enabled")
+  /// Spam placement repeated across >= seedSpamRepeatedThreshold distinct
+  /// seeds, still uncorrected past seedSpamCorrectionGraceMinutes -
+  /// pause-level. Separate toggle from the warning above since this is the
+  /// one that's actually been auto-pausing IPs.
+  seedSpamPauseEnabled   Boolean @default(true) @map("seed_spam_pause_enabled")
+  complaintRateEnabled   Boolean @default(true) @map("complaint_rate_enabled")
+  hardBounceRateEnabled  Boolean @default(true) @map("hard_bounce_rate_enabled")
+  softBounceRateEnabled  Boolean @default(true) @map("soft_bounce_rate_enabled")
+  gmailSpamRateEnabled   Boolean @default(true) @map("gmail_spam_rate_enabled")
+
+  complaintRateWarning  Float @default(0.0010) @map("complaint_rate_warning")
+  complaintRateCritical Float @default(0.0030) @map("complaint_rate_critical")
+  hardBounceRateWarning  Float @default(0.02) @map("hard_bounce_rate_warning")
+  hardBounceRateCritical Float @default(0.05) @map("hard_bounce_rate_critical")
+  softBounceRateWarning Float @default(0.10) @map("soft_bounce_rate_warning")
+  gmailSpamRateWarning  Float @default(0.0008) @map("gmail_spam_rate_warning")
+  gmailSpamRateCritical Float @default(0.0010) @map("gmail_spam_rate_critical")
+
+  /// Distinct seed accounts landing in spam (still uncorrected past the
+  /// grace period below) required before it counts as "repeated" - was a
+  /// hardcoded >= 2.
+  seedSpamRepeatedThreshold     Int @default(2) @map("seed_spam_repeated_threshold")
+  /// Minutes an uncorrected spam-folder placement is given before it counts
+  /// toward the above - was the ad-hoc seed_spam_correction_grace_minutes
+  /// IntegrationSetting, consolidated here so every related knob lives in
+  /// one place/one save action.
+  seedSpamCorrectionGraceMinutes Int @default(60) @map("seed_spam_correction_grace_minutes")
+
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("decision_engine_settings")
+}
+
 /// Every send attempt, for volume accounting and joins to bounce/engagement
 model SendEvent {
   id         BigInt   @id @default(autoincrement())

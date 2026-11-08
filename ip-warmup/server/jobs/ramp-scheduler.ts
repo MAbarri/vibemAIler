@@ -1,12 +1,10 @@
 import { prisma } from '../lib/prisma'
 import { computeDailyTarget } from '../lib/ramp-schedule'
 import { loadRampConfig, type ResolvedRampConfig } from '../lib/ramp-settings'
-import { evaluateHealth, type HealthMetrics, type Action } from '../lib/decision-engine'
+import { evaluateHealth, type HealthMetrics, type Action, type DecisionSettings } from '../lib/decision-engine'
+import { loadDecisionSettings } from '../lib/decision-settings'
 import { utcDayStart, utcDayAfter } from '../lib/date'
-import { getIntegrationSetting } from '../lib/integration-settings'
 import type { IspGroup, IpStatus } from '@prisma/client'
-
-const DEFAULT_SPAM_CORRECTION_GRACE_MINUTES = 60
 
 /**
  * Seeds TODAY's warmup_state row (not tomorrow's - see applyDecision,
@@ -47,12 +45,12 @@ export async function seedInitialWarmupState(ipId: number, day = 1) {
 export async function computeHealthMetrics(
   ipId: number,
   windowHours = 24,
+  settings?: DecisionSettings,
 ): Promise<HealthMetrics> {
   const since = new Date(Date.now() - windowHours * 60 * 60 * 1000)
 
-  const graceMinutesRaw = await getIntegrationSetting('seed_spam_correction_grace_minutes')
-  const graceMinutes = Math.max(0, Number(graceMinutesRaw) || DEFAULT_SPAM_CORRECTION_GRACE_MINUTES)
-  const graceCutoff = new Date(Date.now() - graceMinutes * 60 * 1000)
+  const resolvedSettings = settings ?? (await loadDecisionSettings())
+  const graceCutoff = new Date(Date.now() - resolvedSettings.seedSpamCorrectionGraceMinutes * 60 * 1000)
 
   const ip = await prisma.ipPool.findUniqueOrThrow({ where: { id: ipId } })
 
@@ -82,7 +80,7 @@ export async function computeHealthMetrics(
       // Seed inbox-placement checks (server/jobs/seed-placement-poll.ts)
       // that landed in spam, for sends made through this IP in the window.
       // Only counts placements still *uncorrected* after a grace period
-      // (default 60min, tunable via seed_spam_correction_grace_minutes) -
+      // (default 60min, tunable via Settings - DecisionEngineSettings) -
       // server/jobs/seed-placement-poll.ts's reportNotSpam() corrects
       // nearly all of these within one 20min poll cycle, so a healthy
       // correction pipeline shouldn't itself trip this signal; it still
@@ -109,12 +107,13 @@ export async function computeHealthMetrics(
     blacklistHit: blacklistCheck?.status === 'fail',
     snds: sndsCheck ? { status: sndsCheck.blocked ? 'red' : 'green' } : undefined,
     gmailSpamRate: postmasterMetric?.spamRate ?? undefined,
-    // "Repeated" = spam-folder placement across >= 2 distinct seed
-    // accounts in the window, not just one (a single seed landing in spam
-    // once is a warning - freeze; the same pattern recurring across
-    // multiple independent seeds is a much stronger signal - pause).
+    // "Repeated" = spam-folder placement across >= seedSpamRepeatedThreshold
+    // distinct seed accounts in the window (default 2), not just one (a
+    // single seed landing in spam once is a warning - freeze; the same
+    // pattern recurring across multiple independent seeds is a much
+    // stronger signal - pause).
     seedSpamPlacement: distinctSeedsInSpam > 0,
-    seedSpamPlacementRepeated: distinctSeedsInSpam >= 2,
+    seedSpamPlacementRepeated: distinctSeedsInSpam >= resolvedSettings.seedSpamRepeatedThreshold,
   }
 }
 
@@ -125,8 +124,9 @@ export async function computeHealthMetrics(
  */
 export async function planNextDay(ipId: number) {
   const ip = await prisma.ipPool.findUniqueOrThrow({ where: { id: ipId } })
-  const metrics = await computeHealthMetrics(ipId)
-  const decision = evaluateHealth(metrics)
+  const settings = await loadDecisionSettings()
+  const metrics = await computeHealthMetrics(ipId, 24, settings)
+  const decision = evaluateHealth(metrics, settings)
   const rampConfig = await loadRampConfig()
 
   const nextDay = resolveNextWarmupDay(ip.warmupDay, decision.action, rampConfig)
