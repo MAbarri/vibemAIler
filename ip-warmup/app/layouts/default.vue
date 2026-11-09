@@ -3,6 +3,12 @@ import type { NavigationMenuItem } from '@nuxt/ui'
 
 const route = useRoute()
 const { public: { otherAppUrl } } = useRuntimeConfig()
+const { user, clear } = useUserSession()
+
+async function logout() {
+  await clear()
+  await navigateTo('/login')
+}
 
 const items = computed<NavigationMenuItem[]>(() => [
   { label: 'Dashboard', icon: 'i-lucide-layout-dashboard', to: '/', active: route.path === '/' },
@@ -34,7 +40,19 @@ const otherAppItems: NavigationMenuItem[] = [
       </template>
 
       <template #footer="{ collapsed }">
-        <span v-if="!collapsed" class="text-xs text-muted">Phase 1: single-IP proof of concept</span>
+        <div class="w-full flex flex-col gap-2">
+          <span v-if="!collapsed" class="text-xs text-muted">Phase 1: single-IP proof of concept</span>
+          <div class="flex items-center justify-between px-1 text-sm text-muted">
+            <span v-if="!collapsed">{{ user?.username }}</span>
+            <UButton
+              icon="i-lucide-log-out"
+              variant="ghost"
+              color="neutral"
+              size="xs"
+              @click="logout"
+            />
+          </div>
+        </div>
       </template>
     </UDashboardSidebar>
 

@@ -56,6 +56,18 @@ upsert_env_value() {
   fi
 }
 
+# Only sets the key if it's completely absent - unlike upsert_env_value,
+# never overwrites an existing value. For secrets/credentials that should be
+# generated once and then left alone on every subsequent redeploy (resetting
+# them would silently log out every active session / change the login).
+ensure_env_value() {
+  local file="$1" key="$2" value="$3"
+  if [[ -f "$file" ]] && grep -qE "^${key}=" "$file"; then
+    return
+  fi
+  echo "${key}=\"${value}\"" >> "$file"
+}
+
 # Replaces (or adds) the ?schema=... query parameter on a Postgres URL.
 set_url_schema() {
   local url="$1" schema="$2"
@@ -150,12 +162,23 @@ GOOGLE_POSTMASTER_PRIVATE_KEY=""
 MICROSOFT_SNDS_API_KEY=""
 
 ENCRYPTION_KEY="$(openssl rand -base64 32)"
+
+ADMIN_USER="admin"
+ADMIN_PASS="$(openssl rand -base64 18)"
+NUXT_SESSION_PASSWORD="$(openssl rand -base64 32)"
 EOF
     chown "$APP_USER":"$APP_USER" "$IP_WARMUP_ENV_FILE"
     chmod 600 "$IP_WARMUP_ENV_FILE"
   else
     log "[ip-warmup] $IP_WARMUP_ENV_FILE already exists, leaving its existing keys as-is."
   fi
+
+  # Auth was added after ip-warmup had already been deployed without it on
+  # some boxes - back-fill credentials/session secret only if truly missing,
+  # never clobbering a value an operator already set/changed.
+  ensure_env_value "$IP_WARMUP_ENV_FILE" "ADMIN_USER" "admin"
+  ensure_env_value "$IP_WARMUP_ENV_FILE" "ADMIN_PASS" "$(openssl rand -base64 18)"
+  ensure_env_value "$IP_WARMUP_ENV_FILE" "NUXT_SESSION_PASSWORD" "$(openssl rand -base64 32)"
 
   # Same Postgres role/database as vibemAIler (read from its own .env, which
   # setup.sh already wrote), just a different schema - no separate role/db
